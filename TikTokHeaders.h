@@ -7,6 +7,7 @@
 #import "BHMultipleDownload.h"
 #import "JGProgressHUD/JGProgressHUD.h"
 #import <Photos/Photos.h>
+#import <objc/message.h>
 #import "Settings/ViewController.h"
 #import "Settings/PlaybackSpeed.h"
 
@@ -27,6 +28,7 @@
 
 
 @interface BDImageView: UIImageView
+@property (nonatomic, assign) BOOL bhLongPressAdded; // tweak: gesture added once
 - (void)handleLongPress:(UILongPressGestureRecognizer *)sender;
 - (void)addHandleLongPress;
 - (id)bd_baseImage;
@@ -34,6 +36,7 @@
 @end
 
 @interface TTTAttributedLabel: UILabel 
+@property (nonatomic, assign) BOOL bhLongPressAdded; // tweak: gesture added once
 - (void)handleLongPress:(UILongPressGestureRecognizer *)sender;
 - (void)addHandleLongPress;
 @end
@@ -115,9 +118,24 @@
 @property(nonatomic, copy, readwrite) NSString *nickname;
 @property(nonatomic, copy, readwrite) NSString *signature;
 @property(nonatomic, copy, readwrite) NSString *socialName;
+@property(nonatomic, copy, readwrite) NSString *customID;   // the @handle ("unique_id")
+@property(nonatomic, copy, readwrite) NSString *shortID;
+- (NSString *)uniqueIDForShow;
+- (NSInteger)followStatus;   // 0 = not following (also when they follow you: "Follow back")
+- (NSString *)region;          // the account's region; may be empty for other people's accounts
+- (NSString *)accountRegion;
+- (NSString *)countryCode;
 @property (nonatomic, strong, readwrite) NSNumber *visibleVideosCount;
 - (NSNumber *)followerCount;
 - (NSNumber *)followingCount;
+@end
+
+// profile Follow button (48.1.0): every profile follow ends up in relationBtnClicked:source:
+@interface TIKTOKProfileCTARelationItem : NSObject
+- (AWEUserModel *)user;
+@end
+
+@interface TTKRelationButtonViewModel : NSObject
 @end
 
 @interface AWEAwemeModel : NSObject
@@ -140,6 +158,29 @@
 + (id)rawModelFromLiveRoomModel:(id)arg1;
 + (id)aweLiveRoom_subModelPropertyKey;
 - (void)live_callInitWithDictyCategoryMethod:(id)arg1;
+- (id)aigcInfoModel;            // TTKAIGCInfoModel (48.1.0)
+- (id)moderationAigcInfoModel;  // TTKModerationAIGCInfoModel
+- (id)productData;              // set on Shop / product videos
+- (BOOL)hasProductsOfVSA;
+@end
+
+// 48.1.0 feature hooks (feed filter, comments, player). Types checked against the binary.
+@interface TTKAIGCInfoModel : NSObject
+- (NSInteger)aigcLabelType;
+- (BOOL)createByAI;
+@end
+
+@interface TTKModerationAIGCInfoModel : NSObject
+- (NSInteger)moderationAigcLabelType;
+- (BOOL)hasLikelyAIEditedLabel;
+@end
+
+@interface AWEAwemeResponseModel : NSObject
+@property (nonatomic, copy) NSArray *awemeList;
+@end
+
+@interface AWECommentModel : NSObject
+- (NSString *)content;
 @end
 
 @interface AWEUserWorkCollectionViewCell: UICollectionView
@@ -355,6 +396,32 @@
 @interface AWEPlayVideoPlayerController : NSObject
 @property(nonatomic) AWEAwemeBaseViewController *container;
 - (void)setPlayerSeekTime:(double)arg1 completion:(id)arg2;
+@end
+
+// TikTok 47.x replacement for AWEPlayVideoPlayerController (verified in 47.1.0 runtime dumps)
+@interface TTKMediaVideoPlayerController : NSObject
+@property(nonatomic, weak) AWEAwemeBaseViewController *container;
+@property(nonatomic) BOOL loop;
+- (id)model;                    // AWEAwemeModel
+- (double)currentPlaybackTime;
+- (double)duration;
+- (void)seekToTime:(double)time completion:(id)completion;
+@end
+
+// bottom tab bar (verified in 47.1.0 runtime dumps): one selector per slot decides the item type
+@interface TTKTabBarItemBaseSelector : NSObject
+- (NSInteger)decisionItemType;
+- (NSInteger)tryDecisionItemType;
+- (NSInteger)decisionItemTypeWhenNotInFCP;
+@end
+
+@interface TTKTabBarMallItem : NSObject
+- (BOOL)enableSecondTabMallEntrance;
+- (BOOL)canBeUsedWithTabIndex:(NSInteger)index;
+@end
+
+@interface TTKTabBarFriendsItem : NSObject
+- (BOOL)canBeUsedWithTabIndex:(NSInteger)index;
 @end
 
 @interface TTKSearchEntranceButton: UIButton

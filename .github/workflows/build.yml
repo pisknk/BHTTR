@@ -132,19 +132,57 @@ jobs:
 
           cp packages/*_iphoneos-arm64e.deb artifacts/
 
+      - name: build sideload dylib (non-jailbroken, arm64 + arm64e)
+        run: |
+          export THEOS=$HOME/theos
+          export PATH=$THEOS/bin:$PATH
+          cd $GITHUB_WORKSPACE
+
+          # full clean rebuild - theos does not track the logos generator change
+          make clean
+
+          # sideloading (Sideloadly, ESign, Feather, AltStore, LiveContainer, ...) injects the dylib
+          # into a decrypted TikTok IPA on a non-jailbroken device, where there is no
+          # CydiaSubstrate/ElleKit to load. the internal logos generator hooks through the plain
+          # objc runtime (method_setImplementation) instead, so the dylib needs no hooking library.
+          # rootless scheme only for its @rpath install name, which suits injection into an IPA.
+          make stage LOGOS_DEFAULT_GENERATOR=internal THEOS_PACKAGE_SCHEME=rootless DEBUG=0 FINALPACKAGE=1 ARCHS="arm64 arm64e" TARGET=iphone:clang:16.5:15.0
+
+          DYLIB_PATH=$(find .theos/_ -name "BHTikTok.dylib" | head -n 1)
+          if [ ! -f "$DYLIB_PATH" ]; then
+            echo "ERROR: sideload BHTikTok.dylib not found in .theos/_ staging dir"
+            exit 1
+          fi
+          echo "Found dylib at: $DYLIB_PATH"
+          lipo -info "$DYLIB_PATH"
+
+          # guard: fail if the dylib links anything that only exists on a jailbroken device
+          # (indented otool lines are the load commands; header lines carry the staging path).
+          # match on the path prefix only: /System/Library/Frameworks is fine, /Library/... and
+          # /var/jb/... are jailbreak locations on iOS
+          LINKED=$(otool -L "$DYLIB_PATH" | grep -E '^[[:space:]]' | awk '{print $1}')
+          echo "Linked libraries:"
+          echo "$LINKED"
+          if echo "$LINKED" | grep -Eiq 'substrate|ellekit|libhooker' || echo "$LINKED" | grep -Eq '^(/var/jb/|/Library/)'; then
+            echo "ERROR: sideload dylib depends on a jailbreak-only library"
+            exit 1
+          fi
+
+          cp "$DYLIB_PATH" artifacts/BHTikTok-sideload.dylib
+
       - name: verify artifacts
         run: |
           cd $GITHUB_WORKSPACE
           ls -la artifacts/
 
-          # expect exactly 4 files: 1 dylib + 3 debs (rootless / rootful / roothide)
+          # expect exactly 5 files: 2 dylibs (jailbreak/TrollFools + sideload) + 3 debs (rootless / rootful / roothide)
           FILE_COUNT=$(ls -1 artifacts/ | wc -l | tr -d ' ')
           DEB_COUNT=$(ls -1 artifacts/*.deb 2>/dev/null | wc -l | tr -d ' ')
-          if [ "$FILE_COUNT" -ne 4 ] || [ "$DEB_COUNT" -ne 3 ] || [ ! -f artifacts/BHTikTok.dylib ]; then
-            echo "ERROR: expected 4 artifacts (3 debs + BHTikTok.dylib), got $FILE_COUNT files ($DEB_COUNT debs)"
+          if [ "$FILE_COUNT" -ne 5 ] || [ "$DEB_COUNT" -ne 3 ] || [ ! -f artifacts/BHTikTok.dylib ] || [ ! -f artifacts/BHTikTok-sideload.dylib ]; then
+            echo "ERROR: expected 5 artifacts (3 debs + BHTikTok.dylib + BHTikTok-sideload.dylib), got $FILE_COUNT files ($DEB_COUNT debs)"
             exit 1
           fi
-          echo "All 4 artifacts present."
+          echo "All 5 artifacts present."
 
       - name: upload artifacts
         uses: actions/upload-artifact@v4

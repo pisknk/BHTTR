@@ -253,7 +253,7 @@
         NSData *json = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
         NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"bhttr_labs_dump.json"];
         [json writeToFile:path atomically:YES];
-        [BHIManager showSaveVC:[NSURL fileURLWithPath:path]];
+        [BHIManager showSaveVC:@[[NSURL fileURLWithPath:path]]]; // bug fix: activity items must be an array
     } @catch (NSException *ex) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Dump Failed"
             message:[ex description] preferredStyle:UIAlertControllerStyleAlert];

@@ -1,6 +1,8 @@
 #import "TikTokHeaders.h"
+#import "Settings/BHTestMode.h"
+#import <objc/runtime.h>
 
-NSArray *jailbreakPaths;
+NSSet<NSString *> *jailbreakPaths;
 
 static void showConfirmation(void (^okHandler)(void)) {
   [%c(AWEUIAlertView) showAlertWithTitle:@"BHTikTok, Hi" description:@"Are you sure?" image:nil actionButtonTitle:@"Yes" cancelButtonTitle:@"No" actionBlock:^{
@@ -8,8 +10,262 @@ static void showConfirmation(void (^okHandler)(void)) {
   } cancelBlock:nil];
 }
 
+// HD downloads come from tikwm.com, a third-party service that receives the video's ID.
+// Ask once before the first HD download and remember the answer.
+static void withHDDownloadConsent(void (^proceed)(void)) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults boolForKey:@"hd_download_consent"]) {
+        proceed();
+        return;
+    }
+    [%c(AWEUIAlertView) showAlertWithTitle:@"Download HD Video" description:@"HD videos are downloaded through tikwm.com, a third-party service that will receive this video's ID. Continue?" image:nil actionButtonTitle:@"Continue" cancelButtonTitle:@"Cancel" actionBlock:^{
+        [defaults setBool:YES forKey:@"hd_download_consent"];
+        proceed();
+    } cancelBlock:nil];
+}
+
+// The @handle. 48.1.0: socialName returns the display name when TIKTOKRegionManager isInRegions:
+// matches TikTok's list, so it is not reliable. uniqueIDForShow is customID, or shortID if that is empty.
+static NSString *BHUsernameForUser(AWEUserModel *user) {
+    if (user == nil) return nil;
+    NSString *name = nil;
+    if ([user respondsToSelector:@selector(uniqueIDForShow)]) name = [user uniqueIDForShow];
+    if (![name isKindOfClass:[NSString class]] || name.length == 0) {
+        name = [user respondsToSelector:@selector(customID)] ? user.customID : nil;
+    }
+    if (![name isKindOfClass:[NSString class]] || name.length == 0) name = user.socialName;
+    return [name isKindOfClass:[NSString class]] && name.length > 0 ? name : nil;
+}
+
+static void showDownloadFailure(NSError *error) {
+    [%c(AWEUIAlertView) showAlertWithTitle:@"Download failed" description:error.localizedDescription ?: @"Unknown error" image:nil actionButtonTitle:@"OK" cancelButtonTitle:nil actionBlock:nil cancelBlock:nil];
+}
+
+// ---------------------------------------------------------------------------------------------
+// 48.1.0 features: local stores for "Hide Videos You've Seen" and "Resume Where You Left Off".
+// Both live in NSUserDefaults on this device only and are written in batches, plus when TikTok
+// goes to the background.
+// ---------------------------------------------------------------------------------------------
+static NSString *const kBHSeenIDsKey = @"bh_seen_item_ids";
+static NSString *const kBHResumeKey = @"bh_resume_positions";
+static NSString *const kBHClearSeenNotification = @"com.bhttr.clear-seen-videos";
+static const NSUInteger kBHSeenLimit = 5000;
+static const NSUInteger kBHResumeLimit = 300;
+static NSObject *gBHStoreLock;
+static NSMutableOrderedSet<NSString *> *gBHSeenIDs;
+static NSMutableOrderedSet<NSString *> *gBHResumeOrder;
+static NSMutableDictionary<NSString *, NSNumber *> *gBHResumeTimes;
+static NSUInteger gBHUnsavedChanges;
+
+static void BHSaveLocalStores(void) {
+    NSArray *seen = nil;
+    NSMutableArray *resume = nil;
+    @synchronized (gBHStoreLock) {
+        if (gBHSeenIDs == nil) return;
+        seen = gBHSeenIDs.array;
+        resume = [NSMutableArray arrayWithCapacity:gBHResumeOrder.count];
+        for (NSString *itemID in gBHResumeOrder) {
+            NSNumber *time = gBHResumeTimes[itemID];
+            if (time != nil) [resume addObject:@{@"id": itemID, @"t": time}];
+        }
+        gBHUnsavedChanges = 0;
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:seen forKey:kBHSeenIDsKey];
+    [defaults setObject:resume forKey:kBHResumeKey];
+}
+
+static void BHLoadLocalStores(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gBHStoreLock = [NSObject new];
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        gBHSeenIDs = [NSMutableOrderedSet orderedSet];
+        for (id itemID in [defaults arrayForKey:kBHSeenIDsKey] ?: @[]) {
+            if ([itemID isKindOfClass:[NSString class]]) [gBHSeenIDs addObject:itemID];
+        }
+        gBHResumeOrder = [NSMutableOrderedSet orderedSet];
+        gBHResumeTimes = [NSMutableDictionary dictionary];
+        for (id entry in [defaults arrayForKey:kBHResumeKey] ?: @[]) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSString *itemID = entry[@"id"];
+            NSNumber *time = entry[@"t"];
+            if ([itemID isKindOfClass:[NSString class]] && [time isKindOfClass:[NSNumber class]]) {
+                [gBHResumeOrder addObject:itemID];
+                gBHResumeTimes[itemID] = time;
+            }
+        }
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            BHSaveLocalStores();
+        }];
+        // posted by Settings > Feed > Clear Seen Videos
+        [center addObserverForName:kBHClearSeenNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            @synchronized (gBHStoreLock) { [gBHSeenIDs removeAllObjects]; }
+            BHSaveLocalStores();
+        }];
+    });
+}
+
+static void BHNoteStoreChange(void) {
+    BOOL save = NO;
+    @synchronized (gBHStoreLock) { save = ++gBHUnsavedChanges >= 10; }
+    if (save) BHSaveLocalStores();
+}
+
+static BOOL BHHasSeenItem(NSString *itemID) {
+    if (![itemID isKindOfClass:[NSString class]] || itemID.length == 0) return NO;
+    BHLoadLocalStores();
+    @synchronized (gBHStoreLock) { return [gBHSeenIDs containsObject:itemID]; }
+}
+
+static void BHMarkItemSeen(NSString *itemID) {
+    if (![itemID isKindOfClass:[NSString class]] || itemID.length == 0) return;
+    BHLoadLocalStores();
+    @synchronized (gBHStoreLock) {
+        [gBHSeenIDs removeObject:itemID];
+        [gBHSeenIDs addObject:itemID];
+        while (gBHSeenIDs.count > kBHSeenLimit) [gBHSeenIDs removeObjectAtIndex:0];
+    }
+    BHNoteStoreChange();
+}
+
+static double BHResumeTimeForItem(NSString *itemID) {
+    if (![itemID isKindOfClass:[NSString class]] || itemID.length == 0) return 0;
+    BHLoadLocalStores();
+    @synchronized (gBHStoreLock) { return [gBHResumeTimes[itemID] doubleValue]; }
+}
+
+static void BHSetResumeTimeForItem(NSString *itemID, double time) {
+    if (![itemID isKindOfClass:[NSString class]] || itemID.length == 0) return;
+    BHLoadLocalStores();
+    @synchronized (gBHStoreLock) {
+        [gBHResumeOrder removeObject:itemID];
+        if (time > 0) {
+            [gBHResumeOrder addObject:itemID];
+            gBHResumeTimes[itemID] = @(time);
+        } else {
+            [gBHResumeTimes removeObjectForKey:itemID];
+        }
+        while (gBHResumeOrder.count > kBHResumeLimit) {
+            [gBHResumeTimes removeObjectForKey:gBHResumeOrder.firstObject];
+            [gBHResumeOrder removeObjectAtIndex:0];
+        }
+    }
+    BHNoteStoreChange();
+}
+
+// two-letter region code -> flag emoji, or nil
+static NSString *BHFlagEmoji(NSString *code) {
+    if (![code isKindOfClass:[NSString class]] || code.length != 2) return nil;
+    NSString *upper = code.uppercaseString;
+    NSMutableString *flag = [NSMutableString string];
+    for (NSUInteger i = 0; i < 2; i++) {
+        unichar c = [upper characterAtIndex:i];
+        if (c < 'A' || c > 'Z') return nil;
+        uint32_t scalar = 0x1F1E6 + (c - 'A');
+        NSString *part = [[NSString alloc] initWithBytes:&scalar length:4 encoding:NSUTF32LittleEndianStringEncoding];
+        if (part == nil) return nil;
+        [flag appendString:part];
+    }
+    return flag;
+}
+
+// Feed filter. The For You feed arrives through AWEFeedPbResponseSerializer as an
+// AWEAwemeResponseModel, so only that list is filtered: profiles, links, search and DMs are untouched.
+static BOOL BHIsShopVideo(AWEAwemeModel *model) {
+    if ([model respondsToSelector:@selector(productData)] && [model productData] != nil) return YES;
+    if ([model respondsToSelector:@selector(hasProductsOfVSA)] && [model hasProductsOfVSA]) return YES;
+    return NO;
+}
+
+static BOOL BHIsAIVideo(AWEAwemeModel *model) {
+    id info = [model respondsToSelector:@selector(aigcInfoModel)] ? [model aigcInfoModel] : nil;
+    if ([info respondsToSelector:@selector(createByAI)] && [(TTKAIGCInfoModel *)info createByAI]) return YES;
+    if ([info respondsToSelector:@selector(aigcLabelType)] && [(TTKAIGCInfoModel *)info aigcLabelType] > 0) return YES;
+    id moderation = [model respondsToSelector:@selector(moderationAigcInfoModel)] ? [model moderationAigcInfoModel] : nil;
+    if ([moderation respondsToSelector:@selector(moderationAigcLabelType)] && [(TTKModerationAIGCInfoModel *)moderation moderationAigcLabelType] > 0) return YES;
+    if ([moderation respondsToSelector:@selector(hasLikelyAIEditedLabel)] && [(TTKModerationAIGCInfoModel *)moderation hasLikelyAIEditedLabel]) return YES;
+    return NO;
+}
+
+static void BHFilterFeedResponse(id response) {
+    BOOL hideShop = [BHIManager feedHideShop], hideAI = [BHIManager feedHideAI], hideSeen = [BHIManager feedHideSeen];
+    if (!hideShop && !hideAI && !hideSeen) return;
+    if (![response respondsToSelector:@selector(awemeList)] || ![response respondsToSelector:@selector(setAwemeList:)]) return;
+    NSArray *list = [(AWEAwemeResponseModel *)response awemeList];
+    if (![list isKindOfClass:[NSArray class]] || list.count == 0) return;
+    Class awemeClass = %c(AWEAwemeModel);
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:list.count];
+    NSUInteger shop = 0, ai = 0, seen = 0;
+    for (id item in list) {
+        if ([item isKindOfClass:awemeClass]) {
+            AWEAwemeModel *model = item;
+            if (hideShop && BHIsShopVideo(model)) { shop++; continue; }
+            if (hideAI && BHIsAIVideo(model)) { ai++; continue; }
+            if (hideSeen && BHHasSeenItem(model.itemID)) { seen++; continue; }
+        }
+        [kept addObject:item];
+    }
+    NSString *summary = [NSString stringWithFormat:@"page of %lu: removed %lu Shop, %lu AI, %lu seen", (unsigned long)list.count, (unsigned long)shop, (unsigned long)ai, (unsigned long)seen];
+    if (kept.count == 0) {
+        // an empty page can make the feed stop loading, so keep this one as it is
+        BHTestNote(@"feed.filter", [summary stringByAppendingString:@" (would empty the page, so kept it)"]);
+        return;
+    }
+    BHTestNote(@"feed.filter", summary);
+    if (kept.count != list.count) [(AWEAwemeResponseModel *)response setAwemeList:kept];
+}
+
+static NSString *BHExactCount(NSInteger number) {
+    static NSNumberFormatter *formatter;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [NSNumberFormatter new];
+        formatter.numberStyle = NSNumberFormatterDecimalStyle;
+    });
+    @synchronized (formatter) { return [formatter stringFromNumber:@(number)]; }
+}
+
+static id BHFilterComments(id comments) {
+    if (![BHIManager commentFilter] || ![comments isKindOfClass:[NSArray class]]) return comments;
+    NSArray<NSString *> *words = [BHIManager commentFilterWords];
+    if (words.count == 0) return comments;
+    Class commentClass = %c(AWECommentModel);
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:[comments count]];
+    NSUInteger removed = 0;
+    for (id comment in comments) {
+        NSString *text = [comment isKindOfClass:commentClass] ? [(AWECommentModel *)comment content] : nil;
+        BOOL hide = NO;
+        if ([text isKindOfClass:[NSString class]]) {
+            NSString *lower = text.lowercaseString;
+            for (NSString *word in words) {
+                if ([lower containsString:word]) { hide = YES; break; }
+            }
+        }
+        if (hide) removed++; else [kept addObject:comment];
+    }
+    BHTestNote(@"comments.filter", [NSString stringWithFormat:@"hid %lu of %lu comments", (unsigned long)removed, (unsigned long)[comments count]]);
+    return removed > 0 ? kept : comments;
+}
+
+// copied tiktok.com links: drop the query (sharer IDs, tracking). Only TikTok's own page hosts, so
+// signed CDN download links keep their query. Short vm/vt links stay as they are.
+static NSString *BHCleanTikTokLink(NSString *string) {
+    if (![string isKindOfClass:[NSString class]] || string.length > 2048) return string;
+    NSString *trimmed = [string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSURLComponents *components = [NSURLComponents componentsWithString:trimmed];
+    NSString *host = components.host.lowercaseString;
+    if (components == nil || host == nil || components.query.length == 0) return string;
+    if (![@[@"tiktok.com", @"www.tiktok.com", @"m.tiktok.com"] containsObject:host]) return string;
+    components.query = nil;
+    components.fragment = nil;
+    return components.string ?: string;
+}
+
 %hook AppDelegate
 - (_Bool)application:(UIApplication *)application didFinishLaunchingWithOptions:(id)arg2 {
+    BH_HIT();
     %orig;
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"flex_enebaled"]) {
         [[%c(FLEXManager) performSelector:@selector(sharedManager)] performSelector:@selector(showExplorer)];
@@ -40,7 +296,7 @@ static void showConfirmation(void (^okHandler)(void)) {
 }
 
 static BOOL isAuthenticationShowed = FALSE;
-- (void)applicationDidBecomeActive:(id)arg1 { // old app lock TODO: add face-id
+- (void)applicationDidBecomeActive:(id)arg1 { BH_HIT(); // old app lock TODO: add face-id
   %orig;
 
   if ([BHIManager appLock] && !isAuthenticationShowed) {
@@ -53,6 +309,7 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 
 - (void)applicationWillEnterForeground:(id)arg1 {
+    BH_HIT();
   %orig;
   isAuthenticationShowed = FALSE;
 }
@@ -60,22 +317,19 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook TTKMediaSpeedControlService
 - (void)setPlaybackRate:(CGFloat)arg1 {
+    BH_HIT();
+    // bug fix: with the toggle on but no speed picked yet, every rate change used to be
+    // swallowed (no %orig on that path), freezing TikTok's own speed menu
     NSNumber *speed = [BHIManager selectedSpeed];
-    if (![BHIManager speedEnabled] || [speed isEqualToNumber:@1]) {
-        return %orig;
+    if ([BHIManager speedEnabled] && speed != nil && ![speed isEqualToNumber:@1]) {
+        return %orig([speed floatValue]);
     }
-    if ([BHIManager speedEnabled]) {
-        if ([BHIManager selectedSpeed]) {
-            return %orig([speed floatValue]);
-        }
-    } else {
-        return %orig;
-    }
+    return %orig;
 }
 %end
 
 %hook AWEUserWorkCollectionViewCell
-- (void)configWithModel:(id)arg1 isMine:(BOOL)arg2 { // Video like count & upload date lables
+- (void)configWithModel:(id)arg1 isMine:(BOOL)arg2 { BH_HIT(); // Video like count & upload date lables
     %orig;
     if ([BHIManager videoLikeCount] || [BHIManager videoUploadDate]) {
         for (int i = 0; i < [[self.contentView subviews] count]; i ++) {
@@ -185,24 +439,34 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 
 %hook TTKProfileRootView
-- (void)layoutSubviews { // Video count
+- (void)layoutSubviews { BH_HIT(); // Video count
     %orig;
     if ([BHIManager profileVideoCount]){
         TTKProfileOtherViewController *rootVC = [self yy_viewController];
         AWEUserModel *user = [rootVC user];
         NSNumber *userVideoCount = [user visibleVideosCount];
+        // bug fix: reuse one tagged label instead of adding a new one on every layout pass
+        UILabel *userVideoCountLabel = (UILabel *)[self viewWithTag:1003];
         if (userVideoCount){
-            UILabel *userVideoCountLabel = [[UILabel alloc] initWithFrame:CGRectMake(0,2,100,20.5)];
+            if (![userVideoCountLabel isKindOfClass:[UILabel class]]) {
+                userVideoCountLabel = [[UILabel alloc] initWithFrame:CGRectMake(0,2,100,20.5)];
+                userVideoCountLabel.tag = 1003;
+                userVideoCountLabel.font = [UIFont systemFontOfSize:9.0];
+                [self addSubview:userVideoCountLabel];
+            }
             userVideoCountLabel.text = [NSString stringWithFormat:@"Video Count: %@", userVideoCount];
-            userVideoCountLabel.font = [UIFont systemFontOfSize:9.0];
-            [self addSubview:userVideoCountLabel];
+        } else {
+            [userVideoCountLabel removeFromSuperview];
         }
+    } else {
+        [[self viewWithTag:1003] removeFromSuperview];
     }
 }
 
 // copy profile information (46.5.0: TIKTOKProfileHeaderView was removed by TikTok,
 // so the long-press gesture now lives on the profile root view)
 - (id)initWithFrame:(CGRect)frame {
+    BH_HIT();
     self = %orig;
     if ([BHIManager profileCopy]) {
         [self addHandleLongPress];
@@ -220,7 +484,7 @@ static BOOL isAuthenticationShowed = FALSE;
         if (![rootVC respondsToSelector:@selector(user)]) { return; }
         AWEUserModel *user = [rootVC user];
         if (!user) { return; }
-        NSString *profileInfo = [NSString stringWithFormat:@"Nickname: %@\nUsername: @%@\nFollowers: %@\nFollowing: %@\nBio: %@", user.nickname ?: @"", user.socialName ?: @"", [user followerCount] ?: @0, [user followingCount] ?: @0, user.signature ?: @""];
+        NSString *profileInfo = [NSString stringWithFormat:@"Nickname: %@\nUsername: @%@\nFollowers: %@\nFollowing: %@\nBio: %@", user.nickname ?: @"", BHUsernameForUser(user) ?: @"", [user followerCount] ?: @0, [user followingCount] ?: @0, user.signature ?: @""];
         [%c(AWEUIAlertView) showAlertWithTitle:@"Copy profile information" description:@"Do you want to copy profile information to clipboard?" image:nil actionButtonTitle:@"Yes" cancelButtonTitle:@"No" actionBlock:^{
             UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
             pasteboard.string = profileInfo;
@@ -230,10 +494,13 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 
 %hook BDImageView
-- (void)layoutSubviews { // Profile save
+%property (nonatomic, assign) BOOL bhLongPressAdded;
+- (void)layoutSubviews { BH_HIT(); // Profile save
     %orig;
-    if ([BHIManager profileSave]) {
+    // bug fix: add the gesture once, not on every layout pass
+    if ([BHIManager profileSave] && !self.bhLongPressAdded) {
         [self addHandleLongPress];
+        self.bhLongPressAdded = YES;
     }
 }
 %new - (void)addHandleLongPress {
@@ -242,7 +509,7 @@ static BOOL isAuthenticationShowed = FALSE;
     [self addGestureRecognizer:longPress];
 }
 %new - (void)handleLongPress:(UILongPressGestureRecognizer *)sender {
-    if (sender.state == UIGestureRecognizerStateBegan) {
+    if (sender.state == UIGestureRecognizerStateBegan && [BHIManager profileSave]) {
         [%c(AWEUIAlertView) showAlertWithTitle:@"Save profile image" description:@"Do you want to save this image" image:nil actionButtonTitle:@"Yes" cancelButtonTitle:@"No" actionBlock:^{
             UIImageWriteToSavedPhotosAlbum([self bd_baseImage], self, @selector(image:didFinishSavingWithError:contextInfo:), nil);
   } cancelBlock:nil];
@@ -259,6 +526,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWEUserNameLabel // fake verification
 - (void)layoutSubviews {
+    BH_HIT();
     %orig;
     if ([self.yy_viewController isKindOfClass:(%c(TTKProfileHomeViewController))] && [BHIManager fakeVerified]) {
         [self addVerifiedIcon:true];
@@ -267,10 +535,14 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 
 %hook TTTAttributedLabel // copy profile decription
+%property (nonatomic, assign) BOOL bhLongPressAdded;
 - (void)layoutSubviews {
+    BH_HIT();
     %orig;
-    if ([BHIManager profileCopy]){
+    // bug fix: add the gesture once, not on every layout pass
+    if ([BHIManager profileCopy] && !self.bhLongPressAdded){
         [self addHandleLongPress];
+        self.bhLongPressAdded = YES;
     }
 }
 %new - (void)addHandleLongPress {
@@ -279,7 +551,7 @@ static BOOL isAuthenticationShowed = FALSE;
     [self addGestureRecognizer:longPress];
 }
 %new - (void)handleLongPress:(UILongPressGestureRecognizer *)sender {
-    if (sender.state == UIGestureRecognizerStateBegan) {
+    if (sender.state == UIGestureRecognizerStateBegan && [BHIManager profileCopy]) {
         NSString *profileDescription = [self text];
         [%c(AWEUIAlertView) showAlertWithTitle:@"Copy bio" description:@"Do you want to copy this text to clipboard" image:nil actionButtonTitle:@"Yes" cancelButtonTitle:@"No" actionBlock:^{
              if (profileDescription) {
@@ -291,11 +563,59 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 %end
 
+static void openTweakSettings(void) {
+    UIViewController *top = topMostController();
+    // already showing: don't stack a second copy on top
+    if ([top.navigationController.viewControllers.firstObject isKindOfClass:[ViewController class]]) {
+        return;
+    }
+    UINavigationController *BHTikTokSettings = [[UINavigationController alloc] initWithRootViewController:[[ViewController alloc] init]];
+    [top presentViewController:BHTikTokSettings animated:true completion:nil];
+}
+
+// Fallback way into the tweak settings that does not depend on TikTok's settings screen
+// (whose private structure changes between versions): a three-finger long press anywhere.
+@interface BHSettingsLongPressGesture : UILongPressGestureRecognizer <UIGestureRecognizerDelegate>
+@end
+@implementation BHSettingsLongPressGesture
+- (instancetype)init {
+    self = [super initWithTarget:self action:@selector(handlePress:)];
+    if (self) {
+        self.numberOfTouchesRequired = 3;
+        self.minimumPressDuration = 0.5;
+        self.cancelsTouchesInView = NO;
+        self.delegate = self;
+    }
+    return self;
+}
+- (void)handlePress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        openTweakSettings();
+    }
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
+}
+@end
+
+%hook UIWindow
+- (void)becomeKeyWindow {
+    BH_HIT();
+    %orig;
+    for (UIGestureRecognizer *gesture in self.gestureRecognizers) {
+        if ([gesture isKindOfClass:[BHSettingsLongPressGesture class]]) {
+            return;
+        }
+    }
+    [self addGestureRecognizer:[BHSettingsLongPressGesture new]];
+}
+%end
+
 %hook TTKSettingsBaseCellPlugin
 - (void)didSelectItemAtIndex:(NSInteger)index {
+    BH_HIT();
     if ([self.itemModel.identifier isEqualToString:@"bhtiktok_settings"]) {
-        UINavigationController *BHTikTokSettings = [[UINavigationController alloc] initWithRootViewController:[[ViewController alloc] init]];
-        [topMostController() presentViewController:BHTikTokSettings animated:true completion:nil];
+        openTweakSettings();
     } else {
         return %orig;
     }
@@ -309,8 +629,16 @@ static BOOL isAuthenticationShowed = FALSE;
 // section's models array asynchronously afterwards, wiping it. Injecting in the modelsArray
 // getter instead makes the row self-healing across every rebuild (with dedupe + cached cell).
 - (NSArray *)modelsArray {
+    BH_HIT();
     NSArray *orig = %orig;
-    if (![self.sectionIdentifier isEqualToString:@"account"]) {
+    // match the Account section by identifier, or by its header title in case the identifier
+    // changes between TikTok versions (respondsToSelector: guards against renamed properties)
+    BOOL isAccountSection = [self respondsToSelector:@selector(sectionIdentifier)] && [self.sectionIdentifier isEqualToString:@"account"];
+    if (!isAccountSection && [self respondsToSelector:@selector(sectionHeaderTitle)]) {
+        // nil-safe: messaging a nil title would return 0 == NSOrderedSame
+        isAccountSection = [[self.sectionHeaderTitle lowercaseString] isEqualToString:@"account"];
+    }
+    if (!isAccountSection) {
         return orig;
     }
     for (id model in orig) {
@@ -341,6 +669,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook SparkViewController // alwaysOpenSafari
 - (void)viewWillAppear:(BOOL)animated {
+    BH_HIT();
     if (![BHIManager alwaysOpenSafari]) {
         return %orig;
     }
@@ -374,6 +703,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook CTCarrier // changes country 
 - (NSString *)mobileCountryCode {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -385,6 +715,7 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 
 - (void)setIsoCountryCode:(NSString *)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -396,6 +727,7 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 
 - (NSString *)isoCountryCode {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -407,6 +739,7 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 
 - (NSString *)mobileNetworkCode {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -419,6 +752,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 %hook TTKStoreRegionService
 - (id)storeRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -429,6 +763,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)getStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -439,6 +774,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setStoreRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -451,6 +787,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 %hook TIKTOKRegionManager
 + (NSString *)systemRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -461,6 +798,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 + (id)region {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -471,6 +809,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 + (id)mccmnc {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -481,6 +820,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 + (id)storeRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -491,6 +831,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 + (id)currentRegionV2 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -501,6 +842,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 + (id)localRegion {
+    BH_HIT();
         if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -518,6 +860,7 @@ static BOOL isAuthenticationShowed = FALSE;
 // actually implement simply fails to hook (harmless no-op).
 %hook TTKStoreRegionManager
 - (id)storeRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -528,6 +871,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setStoreRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -538,6 +882,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig(arg1);
 }
 - (id)getStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -548,6 +893,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)getStoreRegionUpperCase {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -558,6 +904,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)appStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -568,6 +915,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setAppStoreRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -578,6 +926,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig(arg1);
 }
 - (id)appSettingStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -588,6 +937,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)userStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -598,6 +948,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)ttStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -608,6 +959,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)individualAccountStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -618,6 +970,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setIndividualAccountStoreRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -631,6 +984,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook TTRegionManager
 - (id)region {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -641,6 +995,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -651,6 +1006,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig(arg1);
 }
 - (id)systemRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -661,6 +1017,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)localRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -671,6 +1028,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)currentAppRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -681,6 +1039,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setCurrentAppRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -691,6 +1050,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig(arg1);
 }
 - (id)storeRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -701,6 +1061,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setStoreRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -711,6 +1072,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig(arg1);
 }
 - (id)getStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -721,6 +1083,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)appStoreRegion {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -731,6 +1094,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setAppStoreRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -749,6 +1113,7 @@ static BOOL isAuthenticationShowed = FALSE;
 // The server still validates the actual migration (IP/eligibility/cooldown); this only reveals the UI.
 %hook PNSChangeRegionSettingsModel
 - (BOOL)isChangeRegionEnabled {
+    BH_HIT();
     if ([BHIManager showRegionChangeOption]) {
         return YES;
     }
@@ -758,6 +1123,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook PNSChangeRegionSettingsModelV2
 - (BOOL)isChangeRegionEnabled {
+    BH_HIT();
     if ([BHIManager showRegionChangeOption]) {
         return YES;
     }
@@ -767,12 +1133,14 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook PNSChangeRegionCountryModelV2
 - (BOOL)hasEntranceShowInfo {
+    BH_HIT();
     if ([BHIManager showRegionChangeOption]) {
         return YES;
     }
     return %orig;
 }
 - (NSInteger)entranceShowType {
+    BH_HIT();
     if ([BHIManager showRegionChangeOption]) {
         NSInteger orig = %orig;
         return orig == 0 ? 1 : orig;
@@ -786,8 +1154,70 @@ static BOOL isAuthenticationShowed = FALSE;
 // the CTCarrier / TTKStoreRegionService / TIKTOKRegionManager / ATSRegionCacheManager /
 // TTKStoreRegionModel / TTInstallIDManager / BDInstallGlobalConfig hooks in this file.
 
+// "Spoof Time Zone & Locale" (Region page): TikTok reports the device time zone and locale region
+// to its servers next to the carrier/store region, so a spoofed region with the real time zone
+// (e.g. Asia/Manila) is inconsistent. Values are computed once in %ctor, before these hooks exist,
+// so the hooks never call back into NSUserDefaults/NSLocale. Read at launch: restart to apply.
+static NSTimeZone *gSpoofTimeZone;
+static NSLocale *gSpoofLocale;
+static NSArray<NSString *> *gSpoofPreferredLanguages;
+
+static void BHPrepareTimeZoneLocaleSpoof(void) {
+    NSDictionary *region = [BHIManager selectedRegion];
+    NSString *code = region[@"code"];
+    if (![BHIManager regionChangingEnabled] || ![BHIManager spoofTimeZoneLocale] || code.length != 2) {
+        return;
+    }
+    NSString *zoneName = [BHIManager timeZoneNameForRegionCode:code];
+    gSpoofTimeZone = zoneName ? [NSTimeZone timeZoneWithName:zoneName] : nil;
+
+    // keep the user's languages, only swap the region part: en-US -> en-GB
+    NSMutableArray<NSString *> *languages = [NSMutableArray array];
+    for (NSString *language in [NSLocale preferredLanguages]) {
+        NSMutableDictionary *components = [[NSLocale componentsFromLocaleIdentifier:language] mutableCopy];
+        components[NSLocaleCountryCode] = code;
+        [languages addObject:[[NSLocale localeIdentifierFromComponents:components] stringByReplacingOccurrencesOfString:@"_" withString:@"-"]];
+    }
+    gSpoofPreferredLanguages = languages.count > 0 ? languages : nil;
+
+    NSMutableDictionary *localeComponents = [[NSLocale componentsFromLocaleIdentifier:[NSLocale currentLocale].localeIdentifier] mutableCopy];
+    localeComponents[NSLocaleCountryCode] = code;
+    gSpoofLocale = [NSLocale localeWithLocaleIdentifier:[NSLocale localeIdentifierFromComponents:localeComponents]];
+}
+
+%hook NSTimeZone
++ (NSTimeZone *)localTimeZone {
+    BH_HIT();
+    return gSpoofTimeZone ?: %orig;
+}
++ (NSTimeZone *)systemTimeZone {
+    BH_HIT();
+    return gSpoofTimeZone ?: %orig;
+}
++ (NSTimeZone *)defaultTimeZone {
+    BH_HIT();
+    return gSpoofTimeZone ?: %orig;
+}
+%end
+
+%hook NSLocale
++ (NSLocale *)currentLocale {
+    BH_HIT();
+    return gSpoofLocale ?: %orig;
+}
++ (NSLocale *)autoupdatingCurrentLocale {
+    BH_HIT();
+    return gSpoofLocale ?: %orig;
+}
++ (NSArray<NSString *> *)preferredLanguages {
+    BH_HIT();
+    return gSpoofPreferredLanguages ?: %orig;
+}
+%end
+
 %hook ATSRegionCacheManager
 - (id)getRegion {
+    BH_HIT();
  if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -798,6 +1228,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)storeRegionFromCache {
+    BH_HIT();
  if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -808,6 +1239,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)storeRegionFromTTNetNotification:(id)arg1 {
+    BH_HIT();
  if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -818,6 +1250,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -828,6 +1261,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig(arg1);
 }
 - (id)region {
+    BH_HIT();
  if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -841,6 +1275,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook TTKStoreRegionModel
 - (id)storeRegion {
+    BH_HIT();
  if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -851,6 +1286,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setStoreRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -862,8 +1298,114 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 %end
 
+// 48.1.0: server-facing region values.
+// Ghidra decompile of -[AWENetworkCommonParamUtilites buildDynamicCommonParamsWithAuthStatus:]
+// shows the region values sent with every request come from places the hooks above never touch:
+//   account_region = currentUser.passport_region, else [TTNetworkManager shareInstance].userRegion
+//   residence      = AWEStorage "User_Residence_Region", else setting "region_of_residence"
+//   current_region = server setting via -[AWEBaseSettings stringForKeyPath:defaultValue:]
+// +[TIKTOKRegionManager currentRegionV2] also prefers the server setting "priority_region".
+// The hooks below cover those sources and rewrite the finished parameter dictionaries.
+// Not covered: TTNet's C++ layer still sends the store-region cookies and the x-tt-store-region
+// header that the server set; Objective-C hooks cannot reach that code.
+
+static NSString *BHSpoofRegionCode(void) {
+    if (![BHIManager regionChangingEnabled]) return nil;
+    NSDictionary *selectedRegion = [BHIManager selectedRegion];
+    id code = selectedRegion[@"code"];
+    return ([code isKindOfClass:[NSString class]] && [code length] > 0) ? code : nil;
+}
+
+// keep the case TikTok used for each value (some parameters are lowercase)
+static NSString *BHRegionLikeOriginal(NSString *code, id original) {
+    if ([original isKindOfClass:[NSString class]] && [original length] > 0 &&
+        [original isEqualToString:[original lowercaseString]]) {
+        return [code lowercaseString];
+    }
+    return [code uppercaseString];
+}
+
+static id BHPatchRegionParams(id params) {
+    NSString *code = BHSpoofRegionCode();
+    if (code == nil && BHTestModeActive()) {
+        BHTestNote(@"region.params", @"not changed: region changing is off or no region is picked");
+    }
+    if (code == nil || ![params isKindOfClass:[NSDictionary class]]) return params;
+    static NSArray<NSString *> *keys;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @[@"account_region", @"residence", @"current_region", @"region", @"sys_region",
+                 @"carrier_region", @"op_region", @"store_region"];
+    });
+    BOOL isMutable = [params isKindOfClass:[NSMutableDictionary class]];
+    NSMutableDictionary *patched = isMutable ? (NSMutableDictionary *)params : [params mutableCopy];
+    NSMutableArray<NSString *> *changes = BHTestModeActive() ? [NSMutableArray array] : nil;
+    for (NSString *key in keys) {
+        id value = patched[key];
+        if (value != nil) { // only replace values TikTok already sends; never add new keys
+            patched[key] = BHRegionLikeOriginal(code, value);
+            [changes addObject:[NSString stringWithFormat:@"%@ %@->%@", key, value, patched[key]]];
+        }
+    }
+    if (changes != nil) {
+        BHTestNote(@"region.params", changes.count ? [changes componentsJoinedByString:@", "]
+                                                    : @"no region keys in this parameter set");
+    }
+    return isMutable ? patched : [patched copy];
+}
+
+%hook AWENetworkCommonParamUtilites
++ (id)commonParameters {
+    BH_HIT();
+    id params = %orig;
+    return BHPatchRegionParams(params);
+}
++ (id)commonParametersForURLString:(id)urlString { BH_HIT(); // TTNet asks for params per URL here
+    id params = %orig;
+    return BHPatchRegionParams(params);
+}
+- (id)commonParams {
+    BH_HIT();
+    id params = %orig;
+    return BHPatchRegionParams(params);
+}
+- (id)commonParamsForURLString:(id)urlString {
+    BH_HIT();
+    id params = %orig;
+    return BHPatchRegionParams(params);
+}
+- (id)buildDynamicCommonParamsWithAuthStatus:(NSInteger)authStatus {
+    BH_HIT();
+    id params = %orig;
+    return BHPatchRegionParams(params);
+}
+%end
+
+%hook TTNetworkManagerChromium
+- (id)userRegion { BH_HIT(); // fallback for account_region; also read by TIKTOKRegionManager.storeRegion
+    id original = %orig;
+    NSString *code = BHSpoofRegionCode();
+    return code ? BHRegionLikeOriginal(code, original) : original;
+}
+%end
+
+%hook AWEBaseSettings
+- (id)stringForKeyPath:(id)keyPath defaultValue:(id)defaultValue {
+    BH_HIT();
+    id original = %orig;
+    NSString *code = BHSpoofRegionCode();
+    if (code != nil && [keyPath isKindOfClass:[NSString class]] &&
+        ([keyPath isEqualToString:@"current_region"] || [keyPath isEqualToString:@"region_of_residence"] ||
+         [keyPath isEqualToString:@"priority_region"])) {
+        return BHRegionLikeOriginal(code, original);
+    }
+    return original;
+}
+%end
+
 %hook TTInstallIDManager
 - (id)currentAppRegion {
+    BH_HIT();
  if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -874,6 +1416,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setCurrentAppRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -887,6 +1430,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook BDInstallGlobalConfig
 - (id)currentAppRegion {
+    BH_HIT();
  if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -897,6 +1441,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (void)setCurrentAppRegion:(id)arg1 {
+    BH_HIT();
     if ([BHIManager regionChangingEnabled]) {
         if ([BHIManager selectedRegion]) {
             NSDictionary *selectedRegion = [BHIManager selectedRegion];
@@ -910,12 +1455,14 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook ACCCreationPublishAction
 - (BOOL)is_open_hd {
+    BH_HIT();
     if ([BHIManager uploadHD]) {
         return 1;
     }
     return %orig;
 }
 - (void)setIs_open_hd:(BOOL)arg1 {
+    BH_HIT();
     if ([BHIManager uploadHD]) {
         %orig(1);
     }
@@ -924,12 +1471,14 @@ static BOOL isAuthenticationShowed = FALSE;
     }
 }
 - (BOOL)is_have_hd {
+    BH_HIT();
     if ([BHIManager uploadHD]) {
         return 1;
     }
     return %orig;
 }
 - (void)setIs_have_hd:(BOOL)arg1 {
+    BH_HIT();
     if ([BHIManager uploadHD]) {
         %orig(1);
     }
@@ -942,6 +1491,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook TTKCommentPanelViewController
 - (void)viewDidLoad {
+    BH_HIT();
     %orig;
     if ([BHIManager transparentCommnet]){
         UIView *commnetView = [self view];
@@ -952,44 +1502,53 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWEAwemeModel // no ads, show porgress bar
 - (id)initWithDictionary:(id)arg1 error:(id *)arg2 {
+    BH_HIT();
     id orig = %orig;
     return [BHIManager hideAds] && self.isAds ? nil : orig;
 }
 - (id)init {
+    BH_HIT();
     id orig = %orig;
     return [BHIManager hideAds] && self.isAds ? nil : orig;
 }
 
 - (BOOL)progressBarDraggable {
+    BH_HIT();
     return [BHIManager progressBar] || %orig;
 }
 - (BOOL)progressBarVisible {
+    BH_HIT();
     return [BHIManager progressBar] || %orig;
 }
 - (void)live_callInitWithDictyCategoryMethod:(id)arg1 {
+    BH_HIT();
     if (![BHIManager disableLive]) {
         %orig;
     }
 }
 + (id)liveStreamURLJSONTransformer {
+    BH_HIT();
     if ([BHIManager disableLive]) {
         return nil;
     }
     return %orig;
 }
 + (id)relatedLiveJSONTransformer {
+    BH_HIT();
     if ([BHIManager disableLive]) {
         return nil;
     }
     return %orig;
 }
 + (id)rawModelFromLiveRoomModel:(id)arg1 {
+    BH_HIT();
     if ([BHIManager disableLive]) {
         return nil;
     }
     return %orig;
 }
 + (id)aweLiveRoom_subModelPropertyKey {
+    BH_HIT();
     if ([BHIManager disableLive]) {
         return nil;
     }
@@ -999,12 +1558,14 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWEPlayInteractionWarningElementView
 - (id)warningImage {
+    BH_HIT();
     if ([BHIManager disableWarnings]) {
         return nil;
     }
     return %orig;
 }
 - (id)warningLabel {
+    BH_HIT();
     if ([BHIManager disableWarnings]) {
         return nil;
     }
@@ -1012,27 +1573,82 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 %end
 
+// 48.1.0: the feed sets the name via authorButton.authorLabel (AWEUserNameLabel).nameLabel, and
+// AWEUserNameLabel now has a containerView, so the label is no longer exactly two levels below
+// AWEPlayInteractionAuthorUserNameButton. Search a few levels up instead of assuming the depth.
+static UIView *BHAuthorNameButtonAbove(UIView *view) {
+    Class buttonClass = %c(AWEPlayInteractionAuthorUserNameButton);
+    UIView *current = view.superview;
+    for (int depth = 0; current != nil && depth < 5; depth++, current = current.superview) {
+        if ([current isKindOfClass:buttonClass]) return current;
+    }
+    return nil;
+}
+
+// the video this name belongs to: the nearest view controller (or its parents) with an AWEAwemeModel
+static AWEAwemeModel *BHAwemeModelForView(UIView *view) {
+    UIViewController *controller = [view yy_viewController];
+    for (int depth = 0; controller != nil && depth < 6; depth++, controller = controller.parentViewController) {
+        if ([controller respondsToSelector:@selector(model)]) {
+            id model = [(AWEFeedCellViewController *)controller model];
+            if ([model isKindOfClass:%c(AWEAwemeModel)]) return model;
+        }
+    }
+    return nil;
+}
+
+// creator's country: the author's account region (not where the video was uploaded, which
+// "Upload Region" shows). TikTok doesn't always send it for other people's accounts.
+static NSString *BHCreatorFlag(AWEUserModel *author) {
+    for (NSString *selectorName in @[@"region", @"accountRegion", @"countryCode"]) {
+        SEL selector = NSSelectorFromString(selectorName);
+        if (![author respondsToSelector:selector]) continue;
+        id value = ((id (*)(id, SEL))objc_msgSend)(author, selector);
+        NSString *flag = BHFlagEmoji(value);
+        if (flag != nil) return flag;
+    }
+    return nil;
+}
+
 %hook TUXLabel
 - (void)setText:(NSString*)arg1 {
-    if ([BHIManager showUsername]) {
-        if ([[[self superview] superview] isKindOfClass:%c(AWEPlayInteractionAuthorUserNameButton)]){
-            AWEFeedCellViewController *rootVC = [[[self superview] superview] yy_viewController];
-            AWEAwemeModel *model = rootVC.model;
-            AWEUserModel *authorModel = model.author;
-            NSString *nickname = authorModel.nickname;
-            NSString *username = authorModel.socialName;
-            %orig(username);
-        }else {
-            %orig;
+    BH_HIT();
+    BOOL wantUsername = [BHIManager showUsername];
+    BOOL wantCountry = [BHIManager creatorCountry];
+    if ((wantUsername || wantCountry) && [arg1 isKindOfClass:[NSString class]]) {
+        UIView *button = BHAuthorNameButtonAbove(self);
+        if (button != nil) {
+            AWEAwemeModel *model = BHAwemeModelForView(button);
+            NSString *text = arg1;
+            if (wantUsername) {
+                NSString *username = BHUsernameForUser(model.author);
+                if (username != nil) {
+                    BHTestNote(@"username.feedLabel", [NSString stringWithFormat:@"showing \"%@\" instead of \"%@\"", username, arg1]);
+                    text = username;
+                } else {
+                    BHTestNote(@"username.feedLabel", model == nil ? @"author button found, but no video model above it"
+                                                                   : @"video model found, but the author has no username");
+                }
+            }
+            if (wantCountry) {
+                NSString *flag = BHCreatorFlag(model.author);
+                BHTestNote(@"creator.country", flag != nil ? [NSString stringWithFormat:@"showing %@", flag]
+                                                           : @"the author has no region in this video's data");
+                if (flag != nil) text = [NSString stringWithFormat:@"%@ %@", text, flag];
+            }
+            if (text != arg1) {
+                %orig(text);
+                return;
+            }
         }
-    }else {
-        %orig;
     }
+    %orig;
 }
 %end
 
 %hook AWENewFeedTableViewController
 - (BOOL)disablePullToRefreshGestureRecognizer {
+    BH_HIT();
     if ([BHIManager disablePullToRefresh]){
         return 1;
     }
@@ -1041,23 +1657,48 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %end
 
+// auto play next video, stop looping, skip recommendations. TikTok 47.x replaced
+// AWEPlayVideoPlayerController with TTKMediaVideoPlayerController (same container property and
+// selectors), so both classes are hooked and share these helpers; whichever exists attaches.
+static AWENewFeedTableViewController *BHFeedControllerForContainer(AWEAwemeBaseViewController *container) {
+    UIViewController *parent = container.parentViewController;
+    return [parent isKindOfClass:%c(AWENewFeedTableViewController)] ? (AWENewFeedTableViewController *)parent : nil;
+}
+
+// returns YES when it scrolled to the next video instead of letting the current one loop
+static BOOL BHAutoPlayNextInsteadOfLooping(AWEAwemeBaseViewController *container) {
+    AWENewFeedTableViewController *feed = BHFeedControllerForContainer(container);
+    if ([BHIManager autoPlay] && feed) {
+        [feed scrollToNextVideo];
+        return YES;
+    }
+    return NO;
+}
+
+static void BHSkipRecommendationCardIfNeeded(AWEAwemeBaseViewController *container) {
+    AWENewFeedTableViewController *feed = BHFeedControllerForContainer(container);
+    if ([BHIManager skipRecommendations] && feed && [[feed currentAweme] isUserRecommendBigCard]) {
+        [feed scrollToNextVideo];
+    }
+}
+
 %hook AWEPlayVideoPlayerController // auto play next video and stop looping video
 - (void)playerWillLoopPlaying:(id)arg1 {
-    if ([BHIManager autoPlay]) {
-        if ([self.container.parentViewController isKindOfClass:%c(AWENewFeedTableViewController)]) {
-            [((AWENewFeedTableViewController *)self.container.parentViewController) scrollToNextVideo];
-            return;
-        }
+    BH_HIT();
+    if (BHAutoPlayNextInsteadOfLooping(self.container)) {
+        return;
     }
     %orig;
 }
 - (BOOL)loop {
+    BH_HIT();
     if ([BHIManager stopPlay]) {
         return 0;
     }
     return %orig; 
 }
 - (void)setLoop:(BOOL)arg1 {
+    BH_HIT();
     if ([BHIManager stopPlay]) {
         %orig(0);
     }else {
@@ -1068,12 +1709,14 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWEMaskInfoModel // Disable Unsensitive Content
 - (BOOL)showMask {
+    BH_HIT();
     if ([BHIManager disableUnsensitive]) {
         return 0;
     }
     return %orig;
 }
 - (void)setShowMask:(BOOL)arg1 {
+    BH_HIT();
     if ([BHIManager disableUnsensitive]) {
         %orig(0);
     }
@@ -1088,12 +1731,14 @@ static BOOL isAuthenticationShowed = FALSE;
 // popup) via UIApplicationUserDidTakeScreenshotNotification. Blocking the registration
 // means those handlers never fire: no detection toasts, no share popup, app-wide.
 - (void)addObserver:(id)observer selector:(SEL)selector name:(NSString *)name object:(id)object {
+    BH_HIT();
     if ([BHIManager disableScreenshotDetection] && [name isEqualToString:@"UIApplicationUserDidTakeScreenshotNotification"]) {
         return;
     }
     %orig;
 }
 - (id)addObserverForName:(id)name object:(id)object queue:(id)queue usingBlock:(id)block {
+    BH_HIT();
     if ([BHIManager disableScreenshotDetection] && [name isEqualToString:@"UIApplicationUserDidTakeScreenshotNotification"]) {
         return nil;
     }
@@ -1104,6 +1749,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %hook AWEIMMessageReadComponent // ghost mode: read receipts (feature #2)
 // stops the "mark as read" sync to TikTok's servers; messages still appear read locally
 - (void)p_markReadSyncToServerWithMessage:(id)arg1 {
+    BH_HIT();
     if ([BHIManager ghostReadReceipts]) {
         return;
     }
@@ -1113,6 +1759,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWEIMMessageDataController // ghost mode: read receipts (belt-and-braces, same selector)
 - (void)p_markReadSyncToServerWithMessage:(id)arg1 {
+    BH_HIT();
     if ([BHIManager ghostReadReceipts]) {
         return;
     }
@@ -1123,6 +1770,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %hook TIMInputStatusManager // ghost mode: typing indicators (feature #2)
 // blocks the input-status ("typing...") signal at the IM SDK layer
 - (void)sendInputStatusWithConversationID:(id)arg1 inputStatus:(long long)arg2 {
+    BH_HIT();
     if ([BHIManager ghostTyping]) {
         return;
     }
@@ -1132,6 +1780,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWEAwemeACLItem // remove default watermark
 - (void)setWatermarkType:(NSUInteger)arg1 {
+    BH_HIT();
     if ([BHIManager removeWatermark]){
         %orig(1);
     }
@@ -1141,6 +1790,7 @@ static BOOL isAuthenticationShowed = FALSE;
     
 }
 - (NSUInteger)watermarkType {
+    BH_HIT();
     if ([BHIManager removeWatermark]){
         return 1;
     }
@@ -1148,19 +1798,43 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 %end
 
-%hook UIButton // follow confirmation broken 
-- (void)_onTouchUpInside {
-    if ([BHIManager followConfirmation] && [self.currentTitle isEqualToString:@"Follow"]) {
+// Follow confirmation (48.1.0). -[UIButton _onTouchUpInside] no longer exists, so hook TikTok's
+// own follow actions instead (language-independent):
+//   profile: main Follow button, the new profile component (followFrom: -> followBySource:) and the
+//            navigation bar button (onFollowBtnClick -> followFrom:) all call relationBtnClicked:source:
+//   lists:   search results, follower lists and suggestions use TTKRelationButtonViewModel follow
+//   feed:    AWEPlayInteractionUserAvatarElement onFollowViewClicked: below
+%hook TIKTOKProfileCTARelationItem
+- (void)relationBtnClicked:(id)button source:(NSInteger)source {
+    BH_HIT();
+    AWEUserModel *user = [self respondsToSelector:@selector(user)] ? [self user] : nil;
+    BOOL notFollowing = user == nil || ![user respondsToSelector:@selector(followStatus)] || user.followStatus == 0;
+    if ([BHIManager followConfirmation] && notFollowing) {
+        BHTestNote(@"follow.profile", @"asked before following from a profile");
         showConfirmation(^(void) {
             %orig;
         });
-    } else {
-        %orig;
+        return;
     }
+    %orig;
+}
+%end
+%hook TTKRelationButtonViewModel
+- (void)follow {
+    BH_HIT();
+    if ([BHIManager followConfirmation]) {
+        BHTestNote(@"follow.list", @"asked before following from a list or search result");
+        showConfirmation(^(void) {
+            %orig;
+        });
+        return;
+    }
+    %orig;
 }
 %end
 %hook AWEPlayInteractionUserAvatarElement
 - (void)onFollowViewClicked:(id)sender {
+    BH_HIT();
     if ([BHIManager followConfirmation]) {
         showConfirmation(^(void) {
             %orig;
@@ -1174,6 +1848,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %hook TTKProfileBaseComponentModel // Fake Followers, Fake Following and FakeVerified.
 
 - (NSDictionary *)bizData {
+    BH_HIT();
 	if ([BHIManager fakeChangesEnabled]) {
 		NSDictionary *originalData = %orig;
 		NSMutableDictionary *modifiedData = [originalData mutableCopy];
@@ -1193,6 +1868,7 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 
 - (NSArray *)components {
+    BH_HIT();
 	if ([BHIManager fakeVerified]) {
 		NSArray *originalComponents = %orig;
 		if ([self.componentID isEqualToString:@"user_account_base_info"] && originalComponents.count == 1) {
@@ -1236,7 +1912,9 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWEFeedVideoButton // like feed confirmation
 - (void)_onTouchUpInside {
-    if ([BHIManager likeConfirmation] && [self.imageNameString isEqualToString:@"ic_like_fill_1_new"]) {
+    BH_HIT();
+    // match TikTok's like-icon family instead of one exact asset name that changes between versions
+    if ([BHIManager likeConfirmation] && [self.imageNameString hasPrefix:@"ic_like"]) {
         showConfirmation(^(void) {
             %orig;
         });
@@ -1247,6 +1925,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 %hook AWECommentPanelCell // like/dislike comment confirmation
 - (void)onLikeAction:(id)arg1 {
+    BH_HIT();
     if ([BHIManager likeCommentConfirmation]) {
         showConfirmation(^(void) {
             %orig;
@@ -1256,6 +1935,7 @@ static BOOL isAuthenticationShowed = FALSE;
     }
 }
 - (void)onDislikeAction:(id)arg1 {
+    BH_HIT();
     if ([BHIManager dislikeCommentConfirmation]) {
         showConfirmation(^(void) {
             %orig;
@@ -1268,11 +1948,12 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWEUserModel // follower, following Count fake  
 - (NSNumber *)followerCount {
+    BH_HIT();
     if ([BHIManager fakeChangesEnabled]) {
         NSString *fakeCountString = [[NSUserDefaults standardUserDefaults] stringForKey:@"follower_count"];
         if (!(fakeCountString.length == 0)) {
             NSInteger fakeCount = [fakeCountString integerValue];
-            return [NSNumber numberWithInt:fakeCount];
+            return @(fakeCount); // bug fix: numberWithInt: truncated counts above INT_MAX
         }
 
         return %orig;
@@ -1281,11 +1962,12 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (NSNumber *)followingCount {
+    BH_HIT();
     if ([BHIManager fakeChangesEnabled]) {
         NSString *fakeCountString = [[NSUserDefaults standardUserDefaults] stringForKey:@"following_count"];
         if (!(fakeCountString.length == 0)) {
             NSInteger fakeCount = [fakeCountString integerValue];
-            return [NSNumber numberWithInt:fakeCount];
+            return @(fakeCount); // bug fix: numberWithInt: truncated counts above INT_MAX
         }
 
         return %orig;
@@ -1297,6 +1979,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWETextInputController
 - (NSUInteger)maxLength {
+    BH_HIT();
     if ([BHIManager extendedComment]) {
         return 500;
     }
@@ -1306,19 +1989,169 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 %hook AWEPlayVideoPlayerController
 - (void)containerDidFullyDisplayWithReason:(NSInteger)arg1 {
-    if ([[[self container] parentViewController] isKindOfClass:%c(AWENewFeedTableViewController)] && [BHIManager skipRecommendations]) {
-        AWENewFeedTableViewController *rootVC = [[self container] parentViewController];
-        AWEAwemeModel *currentModel = [rootVC currentAweme];
-        if ([currentModel isUserRecommendBigCard]) {
-            [rootVC scrollToNextVideo];
-        }
-    }else {
-        %orig;
+    BH_HIT();
+    // bug fix: %orig used to be skipped for every feed video while this toggle was on
+    %orig;
+    BHSkipRecommendationCardIfNeeded(self.container);
+}
+%end
+
+// Seen videos and resume positions, from the 48.1 player. A video counts as seen after 2 seconds
+// on screen. A position is kept for videos of a minute or longer, stopped more than 10 seconds
+// from either end.
+static char kBHDisplayStartKey;
+
+static NSString *BHPlayerItemID(TTKMediaVideoPlayerController *player) {
+    id model = [player respondsToSelector:@selector(model)] ? [player model] : nil;
+    if (![model isKindOfClass:%c(AWEAwemeModel)]) return nil;
+    NSString *itemID = [(AWEAwemeModel *)model itemID];
+    return [itemID isKindOfClass:[NSString class]] && itemID.length > 0 ? itemID : nil;
+}
+
+static void BHPlayerDidStartDisplay(TTKMediaVideoPlayerController *player) {
+    objc_setAssociatedObject(player, &kBHDisplayStartKey, [NSDate date], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (![BHIManager resumePlayback]) return;
+    NSString *itemID = BHPlayerItemID(player);
+    double saved = BHResumeTimeForItem(itemID);
+    if (saved <= 0) return;
+    __weak TTKMediaVideoPlayerController *weakPlayer = player;
+    // the player may not have its duration yet when the cell appears
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        TTKMediaVideoPlayerController *strongPlayer = weakPlayer;
+        if (strongPlayer == nil || ![itemID isEqualToString:BHPlayerItemID(strongPlayer)]) return;
+        double duration = [strongPlayer duration];
+        double current = [strongPlayer currentPlaybackTime];
+        if (duration > 0 && saved > duration - 10) return;
+        if (current > saved - 2) return;
+        [strongPlayer seekToTime:saved completion:nil];
+        BHTestNote(@"playback.resume", [NSString stringWithFormat:@"resumed a video at %.0f s of %.0f s", saved, duration]);
+    });
+}
+
+static void BHPlayerDidEndDisplay(TTKMediaVideoPlayerController *player) {
+    NSString *itemID = BHPlayerItemID(player);
+    if (itemID == nil) return;
+    NSDate *start = objc_getAssociatedObject(player, &kBHDisplayStartKey);
+    objc_setAssociatedObject(player, &kBHDisplayStartKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if ([BHIManager feedHideSeen] && start != nil && -[start timeIntervalSinceNow] >= 2) {
+        BHMarkItemSeen(itemID);
+        BHTestNote(@"feed.seen", @"remembered a watched video");
     }
+    if ([BHIManager resumePlayback]) {
+        double duration = [player duration];
+        double current = [player currentPlaybackTime];
+        BOOL keep = duration >= 60 && current >= 10 && current <= duration - 10;
+        BHSetResumeTimeForItem(itemID, keep ? current : 0);
+        if (keep) BHTestNote(@"playback.resume.saved", [NSString stringWithFormat:@"saved %.0f s of %.0f s", current, duration]);
+    }
+}
+
+%hook TTKMediaVideoPlayerController // 47.x player: auto play next, stop looping, skip recommendations
+- (void)playerWillLoopPlaying:(id)arg1 {
+    BH_HIT();
+    if (BHAutoPlayNextInsteadOfLooping(self.container)) {
+        return;
+    }
+    %orig;
+}
+- (BOOL)loop {
+    BH_HIT();
+    if ([BHIManager stopPlay]) {
+        return NO;
+    }
+    return %orig;
+}
+- (void)setLoop:(BOOL)arg1 {
+    BH_HIT();
+    %orig([BHIManager stopPlay] ? NO : arg1);
+}
+- (void)containerDidFullyDisplayWithReason:(NSInteger)arg1 {
+    BH_HIT();
+    %orig;
+    BHSkipRecommendationCardIfNeeded(self.container);
+    BHPlayerDidStartDisplay(self);
+}
+- (void)containerDidEndDisplaying {
+    BH_HIT();
+    BHPlayerDidEndDisplay(self); // before %orig, while the player still has its position
+    %orig;
+}
+%end
+
+// Shop -> Friends. Each bottom-bar slot is filled by a TTKTabBarItemBaseSelector subclass
+// (TTKTabbarSecondTabSelector for slot 2, where Shop sits) whose decisionItemType returns the type
+// of the item to show. With "Replace Shop with Friends" on, a slot that resolves to the Mall (Shop)
+// item gets the Friends item instead. Item types are read from the items themselves, never
+// hardcoded. Verified against TikTok 47.1.0 runtime class dumps. Read at launch: restart to apply.
+static NSInteger BHTabItemType(NSString *className) {
+    Class cls = NSClassFromString(className);
+    if (![cls respondsToSelector:@selector(sharedInstance)]) {
+        return NSNotFound;
+    }
+    id item = ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedInstance));
+    if (![item respondsToSelector:@selector(itemType)]) {
+        return NSNotFound;
+    }
+    return ((NSInteger (*)(id, SEL))objc_msgSend)(item, @selector(itemType));
+}
+
+static NSInteger BHReplaceShopItemType(NSInteger type) {
+    static NSInteger mallType = NSNotFound, friendsType = NSNotFound;
+    static BOOL resolved = NO, resolving = NO;
+    if (![BHIManager replaceShopWithFriends]) {
+        return type;
+    }
+    if (!resolved) {
+        if (resolving) {
+            return type; // creating an item re-entered a selector: answer stock for that call
+        }
+        resolving = YES;
+        mallType = BHTabItemType(@"TTKTabBarMallItem");
+        friendsType = BHTabItemType(@"TTKTabBarFriendsItem");
+        resolving = NO;
+        resolved = YES;
+    }
+    return (mallType != NSNotFound && friendsType != NSNotFound && type == mallType) ? friendsType : type;
+}
+
+%hook TTKTabBarItemBaseSelector
+- (NSInteger)decisionItemType {
+    BH_HIT();
+    NSInteger type = %orig;
+    return BHReplaceShopItemType(type);
+}
+- (NSInteger)tryDecisionItemType {
+    BH_HIT();
+    NSInteger type = %orig;
+    return BHReplaceShopItemType(type);
+}
+- (NSInteger)decisionItemTypeWhenNotInFCP {
+    BH_HIT();
+    NSInteger type = %orig;
+    return BHReplaceShopItemType(type);
+}
+%end
+
+%hook TTKTabBarMallItem
+- (BOOL)enableSecondTabMallEntrance {
+    BH_HIT();
+    return [BHIManager replaceShopWithFriends] ? NO : %orig;
+}
+- (BOOL)canBeUsedWithTabIndex:(NSInteger)index {
+    BH_HIT();
+    return [BHIManager replaceShopWithFriends] ? NO : %orig;
+}
+%end
+
+%hook TTKTabBarFriendsItem
+- (BOOL)canBeUsedWithTabIndex:(NSInteger)index {
+    BH_HIT();
+    return [BHIManager replaceShopWithFriends] ? YES : %orig;
 }
 %end
 %hook AWEProfileEditTextViewController
 - (NSInteger)maxTextLength {
+    BH_HIT();
     if ([BHIManager extendedBio]) {
         return 222;
     }
@@ -1348,6 +2181,7 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 
 - (void)layoutSubviews {
+    BH_HIT();
     %orig;
     if ([BHIManager uploadRegion]){
         for (int i = 0; i < [[self subviews] count]; i ++){
@@ -1366,6 +2200,9 @@ static BOOL isAuthenticationShowed = FALSE;
         NSString *countryID = model.region;
         UILabel *uploadLabel = [[UILabel alloc]initWithFrame:CGRectMake(0,2,39.5,20.5)];
         NSString *countryEmoji = [self emojiForCountryCode:countryID];
+        if (!countryEmoji) {
+            return; // bug fix: no region on this video used to show "(null) •"
+        }
         uploadLabel.text = [NSString stringWithFormat:@"%@ •",countryEmoji];
         uploadLabel.tag = 666;
         [uploadLabel setTextColor: [UIColor whiteColor]];
@@ -1380,16 +2217,20 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook AWELiveFeedEntranceView
 - (void)switchStateWithTapped:(BOOL)arg1 {
-    if (![BHIManager liveActionEnabled] || [BHIManager selectedLiveAction] == 0) {
+    BH_HIT();
+    // bug fix: the old "== 0" compared the NSNumber pointer (a nil check), and the
+    // "Playback Speed" action (2) was never handled
+    NSInteger action = [[BHIManager selectedLiveAction] integerValue];
+    if (![BHIManager liveActionEnabled] || action == 0) {
         %orig;
-    } else if ([BHIManager liveActionEnabled] && [[BHIManager selectedLiveAction] intValue] == 1) {
-        UINavigationController *BHTikTokSettings = [[UINavigationController alloc] initWithRootViewController:[[ViewController alloc] init]];
-        [topMostController() presentViewController:BHTikTokSettings animated:true completion:nil];
-    } 
-    else {
+    } else if (action == 1) {
+        openTweakSettings();
+    } else if (action == 2) {
+        UINavigationController *speedPicker = [[UINavigationController alloc] initWithRootViewController:[PlaybackSpeed new]];
+        [topMostController() presentViewController:speedPicker animated:true completion:nil];
+    } else {
         %orig;
     }
-
 }
 %end
 
@@ -1400,6 +2241,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %property (nonatomic, retain) NSString *fileextension;
 %property (nonatomic, retain) UIProgressView *progressView;
 - (void)configWithModel:(id)model {
+    BH_HIT();
     %orig;
     self.elementsHidden = false;
     if ([BHIManager downloadButton]){
@@ -1410,6 +2252,7 @@ static BOOL isAuthenticationShowed = FALSE;
     }
 }
 - (void)configureWithModel:(id)model {
+    BH_HIT();
     %orig;
     self.elementsHidden = false;
     if ([BHIManager downloadButton]){
@@ -1440,15 +2283,18 @@ static BOOL isAuthenticationShowed = FALSE;
 %new - (void)downloadHDVideo:(AWEAwemeBaseViewController *)rootVC {
     NSString *as = rootVC.model.itemID;
     NSURL *downloadableURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://tikwm.com/video/media/hdplay/%@.mp4", as]];
-    self.fileextension = [rootVC.model.video.playURL bestURLtoDownloadFormat];
-    if (downloadableURL) {
+    if (!downloadableURL) {
+        return;
+    }
+    withHDDownloadConsent(^{
+        self.fileextension = @"mp4"; // tikwm's hdplay endpoint always serves mp4
         BHDownload *dwManager = [[BHDownload alloc] init];
         [dwManager downloadFileWithURL:downloadableURL];
         [dwManager setDelegate:self];
         self.hud = [JGProgressHUD progressHUDWithStyle:JGProgressHUDStyleDark];
         self.hud.textLabel.text = @"Downloading";
         [self.hud showInView:topMostController().view];
-    }
+    });
 }
 %new - (void)downloadVideo:(AWEAwemeBaseViewController *)rootVC {
     NSString *as = rootVC.model.itemID;
@@ -1498,10 +2344,11 @@ static BOOL isAuthenticationShowed = FALSE;
 
             BHMultipleDownload *dwManager = [[BHMultipleDownload alloc] init];
             [dwManager setDelegate:self];
-            [dwManager downloadFiles:fileURLs];
+            // show the HUD first: an empty album reports failure synchronously from downloadFiles:
             self.hud = [JGProgressHUD progressHUDWithStyle:JGProgressHUDStyleDark];
             self.hud.textLabel.text = @"Downloading";
             [self.hud showInView:topMostController().view];
+            [dwManager downloadFiles:fileURLs];
 
 }
 %new - (void)downloadMusic:(AWEAwemeBaseViewController *)rootVC {
@@ -1763,13 +2610,16 @@ static BOOL isAuthenticationShowed = FALSE;
     }
     else {
         for (NSURL *url in downloadedFilePaths) {
-            [BHIManager saveMedia:url fileExtension:self.fileextension];
+            // bug fix: use each file's own extension (self.fileextension is the last photo's)
+            NSString *extension = url.pathExtension.lowercaseString;
+            [BHIManager saveMedia:url fileExtension:extension.length > 0 ? extension : self.fileextension];
         }
     }
 }
 %new - (void)downloaderDidFailureWithError:(NSError *)error {
     if (error) {
         [self.hud dismiss];
+        showDownloadFailure(error);
     }
 }
 
@@ -1777,8 +2627,8 @@ static BOOL isAuthenticationShowed = FALSE;
     self.progressView.progress = progress;
     self.hud.detailTextLabel.text = [BHIManager getDownloadingPersent:progress];
     self.hud.tapOutsideBlock = ^(JGProgressHUD * _Nonnull HUD) {
-        self.hud.textLabel.text = @"Backgrounding ✌️";
-        [self.hud dismissAfterDelay:0.4];
+        HUD.textLabel.text = @"Backgrounding ✌️";
+        [HUD dismissAfterDelay:0.4];
     };
 }
 %new - (void)downloadDidFinish:(NSURL *)filePath Filename:(NSString *)fileName {
@@ -1798,6 +2648,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %new - (void)downloadDidFailureWithError:(NSError *)error {
     if (error) {
         [self.hud dismiss];
+        showDownloadFailure(error);
     }
 }
 %end
@@ -1808,6 +2659,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %property (nonatomic, retain) UIProgressView *progressView;
 %property (nonatomic, retain) NSString *fileextension;
 - (void)configWithModel:(id)model {
+    BH_HIT();
     %orig;
     self.elementsHidden = false;
     if ([BHIManager downloadButton]){
@@ -1818,6 +2670,7 @@ static BOOL isAuthenticationShowed = FALSE;
     }
 }
 - (void)configureWithModel:(id)model {
+    BH_HIT();
     %orig;
     self.elementsHidden = false;
     if ([BHIManager downloadButton]){
@@ -1848,15 +2701,18 @@ static BOOL isAuthenticationShowed = FALSE;
 %new - (void)downloadHDVideo:(AWEAwemeBaseViewController *)rootVC {
     NSString *as = rootVC.model.itemID;
     NSURL *downloadableURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://tikwm.com/video/media/hdplay/%@.mp4", as]];
-    self.fileextension = [rootVC.model.video.playURL bestURLtoDownloadFormat];
-    if (downloadableURL) {
+    if (!downloadableURL) {
+        return;
+    }
+    withHDDownloadConsent(^{
+        self.fileextension = @"mp4"; // tikwm's hdplay endpoint always serves mp4
         BHDownload *dwManager = [[BHDownload alloc] init];
         [dwManager downloadFileWithURL:downloadableURL];
         [dwManager setDelegate:self];
         self.hud = [JGProgressHUD progressHUDWithStyle:JGProgressHUDStyleDark];
         self.hud.textLabel.text = @"Downloading";
         [self.hud showInView:topMostController().view];
-    }
+    });
 }
 %new - (void)downloadVideo:(AWEAwemeBaseViewController *)rootVC {
     NSString *as = rootVC.model.itemID;
@@ -2008,8 +2864,8 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %new - (void)downloadProgress:(float)progress {
         self.hud.tapOutsideBlock = ^(JGProgressHUD * _Nonnull HUD) {
-        self.hud.textLabel.text = @"Backgrounding ✌️";
-        [self.hud dismissAfterDelay:0.4];
+        HUD.textLabel.text = @"Backgrounding ✌️";
+        [HUD dismissAfterDelay:0.4];
     };
     self.progressView.progress = progress;
     self.hud.detailTextLabel.text = [BHIManager getDownloadingPersent:progress];
@@ -2031,6 +2887,7 @@ static BOOL isAuthenticationShowed = FALSE;
 %new - (void)downloadDidFailureWithError:(NSError *)error {
     if (error) {
         [self.hud dismiss];
+        showDownloadFailure(error);
     }
 }
 %end
@@ -2078,103 +2935,113 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 
 %hook NSFileManager
+// set lookup: this runs for every file-exists check in the app
 -(BOOL)fileExistsAtPath:(id)arg1 {
-	for (NSString *file in jailbreakPaths) {
-		if ([arg1 isEqualToString:file]) {
-			return NO;
-		}
+    BH_HIT();
+	if ([arg1 isKindOfClass:[NSString class]] && [jailbreakPaths containsObject:arg1]) {
+		return NO;
 	}
 	return %orig;
 }
 -(BOOL)fileExistsAtPath:(id)arg1 isDirectory:(BOOL*)arg2 {
-	for (NSString *file in jailbreakPaths) {
-		if ([arg1 isEqualToString:file]) {
-			return NO;
-		}
+    BH_HIT();
+	if ([arg1 isKindOfClass:[NSString class]] && [jailbreakPaths containsObject:arg1]) {
+		return NO;
 	}
 	return %orig;
 }
 %end
 %hook BDADeviceHelper
 +(bool)isJailBroken {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook UIDevice
 +(bool)btd_isJailBroken {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook TTInstallUtil
 +(bool)isJailBroken {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook AppsFlyerUtils
 +(bool)isJailbrokenWithSkipAdvancedJailbreakValidation:(bool)arg2 {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook PIPOIAPStoreManager
 -(bool)_pipo_isJailBrokenDeviceWithProductID:(id)arg2 orderID:(id)arg3 {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook IESLiveDeviceInfo
 +(bool)isJailBroken {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook PIPOStoreKitHelper
 -(bool)isJailBroken {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook BDInstallNetworkUtility
 +(bool)isJailBroken {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook TTAdSplashDeviceHelper
 +(bool)isJailBroken {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook GULAppEnvironmentUtil
 +(bool)isFromAppStore {
+    BH_HIT();
 	return YES;
 }
 +(bool)isAppStoreReceiptSandbox {
+    BH_HIT();
 	return NO;
-}
-+(bool)isAppExtension {
-	return YES;
 }
 %end
 
 %hook FBSDKAppEventsUtility
 +(bool)isDebugBuild {
+    BH_HIT();
 	return NO;
 }
 %end
 
 %hook AWEAPMManager
 +(id)signInfo {
+    BH_HIT();
 	return @"AppStore";
 }
 %end
 
 %hook NSBundle
 -(id)pathForResource:(id)arg1 ofType:(id)arg2 {
+    BH_HIT();
 	if ([arg2 isEqualToString:@"mobileprovision"]) {
 		return nil;
 	}
@@ -2183,17 +3050,20 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 %hook AWESecurity
 - (void)resetCollectMode {
+    BH_HIT();
 	return;
 }
 %end
 %hook MSManagerOV
 - (id)setMode {
+    BH_HIT();
 	return (id (^)(id)) ^{
 	};
 }
 %end
 %hook MSConfigOV
 - (id)setMode {
+    BH_HIT();
 	return (id (^)(id)) ^{
 	};
 }
@@ -2205,6 +3075,7 @@ static BOOL isAuthenticationShowed = FALSE;
 // clamps a requested count to the stock tier cap, isAtMaxDownloadCount stops refills at the cap.
 %hook AWEOfflineVideoConfigUtils
 + (NSInteger)shouldDownloadCount {
+    BH_HIT();
     NSNumber *custom = [BHIManager offlineVideosLimit];
     if (custom != nil && [custom integerValue] > 0) {
         return [custom integerValue];
@@ -2212,6 +3083,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 + (NSInteger)defaultShouldDownloadCount {
+    BH_HIT();
     NSNumber *custom = [BHIManager offlineVideosLimit];
     if (custom != nil && [custom integerValue] > 0) {
         return [custom integerValue];
@@ -2219,6 +3091,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 + (int)getFinalCountWithCount:(int)count {
+    BH_HIT();
     // only ever raise the stock clamp, never shrink it or alter sentinel values
     int stock = %orig;
     NSNumber *custom = [BHIManager offlineVideosLimit];
@@ -2228,6 +3101,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return stock;
 }
 + (BOOL)isAtMaxDownloadCount {
+    BH_HIT();
     NSNumber *custom = [BHIManager offlineVideosLimit];
     if (custom != nil && [custom integerValue] > 0) {
         return NO; // don't stop refilling at the stock cap
@@ -2242,6 +3116,7 @@ static BOOL isAuthenticationShowed = FALSE;
 // NOTE: do NOT hook ABTestMonitor*/exposure paths (tracking) — overrides stay local-only.
 %hook AWEABTestManager
 - (id)getStableValueWithKey:(id)key {
+    BH_HIT();
     id override = [BHIManager abOverrides][key];
     if (override) {
         return override;
@@ -2249,6 +3124,7 @@ static BOOL isAuthenticationShowed = FALSE;
     return %orig;
 }
 - (id)getUidABTestValue:(id)key stable:(BOOL)stable defaultValue:(id)defaultValue {
+    BH_HIT();
     id override = [BHIManager abOverrides][key];
     if (override) {
         return override;
@@ -2259,6 +3135,7 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %hook TTKClientABTestService
 - (id)clientABValueFor:(id)key {
+    BH_HIT();
     id override = [BHIManager abOverrides][key];
     if (override) {
         return override;
@@ -2268,8 +3145,243 @@ static BOOL isAuthenticationShowed = FALSE;
 %end
 
 
+// ---------------------------------------------------------------------------------------------
+// 48.1.0 features. Every selector and argument type below was checked against MusicallyCore 48.1.0.
+// ---------------------------------------------------------------------------------------------
+
+// Feed filter: Shop, AI-generated and already-seen videos, For You feed only.
+%hook AWEFeedPbResponseSerializer
+- (id)responseModelFromJson:(id)json originType:(NSUInteger)originType error:(NSError **)error response:(id)response {
+    BH_HIT();
+    id model = %orig;
+    BHFilterFeedResponse(model);
+    return model;
+}
+%end
+
+// Ghost mode: stories. _reportStoryRead: is the only caller of the network report, and it retries,
+// so both are stopped. The story can still show as watched on this device.
+%hook TTKStoryManager
+- (void)_reportStoryRead:(id)storyID authorID:(id)authorID unlocked:(id)unlocked retryCnt:(NSInteger)retryCount {
+    BH_HIT();
+    if ([BHIManager ghostStoryViews]) {
+        BHTestNote(@"ghost.story", @"didn't report a story view");
+        return;
+    }
+    %orig;
+}
+%end
+
+%hook TTKStoryNetworkService
++ (void)reportStoryViewedWithStoryID:(id)storyID uid:(id)uid completion:(id)completion {
+    BH_HIT();
+    if ([BHIManager ghostStoryViews]) {
+        BHTestNote(@"ghost.story", @"didn't report a story view");
+        return;
+    }
+    %orig;
+}
++ (void)reportStoryViewedWithStoryID:(id)storyID uid:(id)uid unlocked:(id)unlocked completion:(id)completion {
+    BH_HIT();
+    if ([BHIManager ghostStoryViews]) {
+        BHTestNote(@"ghost.story", @"didn't report a story view");
+        return;
+    }
+    %orig;
+}
+%end
+
+// Ghost mode: profile views (the "Profile views" list other people see)
+%hook TTKProfileViewsVisitor
+- (BOOL)p_shouldReportProfileView {
+    BH_HIT();
+    if ([BHIManager ghostProfileViews]) return NO;
+    return %orig;
+}
+- (void)reportProfileView {
+    BH_HIT();
+    if ([BHIManager ghostProfileViews]) {
+        BHTestNote(@"ghost.profile", @"didn't report a profile view");
+        return;
+    }
+    %orig;
+}
+%end
+
+// Exact counts: TikTok formats like, view, comment and follower counts here ("1.2M").
+// The accessibility variants stay short for VoiceOver.
+%hook AWEInternationalFormatter
++ (id)formatedNumber:(NSInteger)number {
+    BH_HIT();
+    if ([BHIManager exactCounts]) return BHExactCount(number);
+    return %orig;
+}
++ (id)formatedNumber:(NSInteger)number policy:(NSUInteger)policy {
+    BH_HIT();
+    if ([BHIManager exactCounts]) return BHExactCount(number);
+    return %orig;
+}
++ (id)formatedNumber:(NSInteger)number policy:(NSUInteger)policy shortVersion:(BOOL)shortVersion {
+    BH_HIT();
+    if ([BHIManager exactCounts]) return BHExactCount(number);
+    return %orig;
+}
++ (id)formatedLargeNumber:(NSInteger)number {
+    BH_HIT();
+    if ([BHIManager exactCounts]) return BHExactCount(number);
+    return %orig;
+}
++ (id)formatedLargeNumber:(NSInteger)number shortVersion:(BOOL)shortVersion {
+    BH_HIT();
+    if ([BHIManager exactCounts]) return BHExactCount(number);
+    return %orig;
+}
+%end
+
+// Comment keyword filter: every loaded page of comments passes through here
+%hook TTKCommentListDataController
+- (id)processWithDeduplicatedCommentArray:(id)comments {
+    BH_HIT();
+    id filtered = BHFilterComments(comments);
+    return %orig(filtered);
+}
+%end
+
+// Skip the splash ad: answer "no" where TikTok asks whether to show one. The display call
+// itself is left alone, because the launch flow waits for it to finish.
+%hook BDASplashManager
+- (BOOL)shouldShowSplashAccordingToUDP {
+    BH_HIT();
+    if ([BHIManager skipSplashAd]) {
+        BHTestNote(@"splash", @"skipped the splash ad");
+        return NO;
+    }
+    return %orig;
+}
+- (BOOL)shouldShowSplashAccordingToUDPAndPreloadData:(id)data {
+    BH_HIT();
+    if ([BHIManager skipSplashAd]) {
+        BHTestNote(@"splash", @"skipped the splash ad");
+        return NO;
+    }
+    return %orig;
+}
+%end
+
+%hook AWEAwesomeSplashManager
+- (BOOL)shouldShowAwesomeSplash {
+    BH_HIT();
+    if ([BHIManager skipSplashAd]) return NO;
+    return %orig;
+}
+- (BOOL)canShowSplashWithTabType:(NSInteger)tabType {
+    BH_HIT();
+    if ([BHIManager skipSplashAd]) return NO;
+    return %orig;
+}
+%end
+
+// Telemetry: drop analytics events in the ObjC tracking SDKs. Reporting done from TikTok's C++
+// code is out of reach.
+static BOOL BHDropTelemetry(void) {
+    if (![BHIManager disableTelemetry]) return NO;
+    static _Atomic long long dropped;
+    long long count = ++dropped;
+    if (BHTestModeActive() && (count == 1 || count % 100 == 0)) {
+        BHTestNote(@"telemetry", [NSString stringWithFormat:@"dropped %lld analytics events", count]);
+    }
+    return YES;
+}
+
+%hook BDTrackerProtocol
++ (void)eventV3:(id)event params:(id)params { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventV3:(id)event params:(id)params isDoubleSending:(BOOL)doubleSending { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventV3:(id)event params:(id)params isDoubleSending:(BOOL)doubleSending needAvoid:(BOOL)needAvoid { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventV3:(id)event params:(id)params needAvoid:(BOOL)needAvoid { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
+%end
+
+%hook TTTracker
++ (void)event:(id)event { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)event:(id)event label:(id)label { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)event:(id)event label:(id)label json:(id)json { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventData:(id)data { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventData:(id)data isV3Format:(BOOL)v3 { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventData:(id)data policy:(NSInteger)policy { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventData:(id)data policy:(NSInteger)policy isV3Format:(BOOL)v3 { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventV3:(id)event params:(id)params { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)eventV3:(id)event params:(id)params isDoubleSending:(BOOL)doubleSending { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
+%end
+
+%hook FIRAnalytics
++ (void)logEventWithName:(id)name parameters:(id)parameters { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)logEventWithOrigin:(id)origin name:(id)name parameters:(id)parameters { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
+%end
+
+%hook HMDTTMonitor
++ (void)trackService:(id)service metrics:(id)metrics dimension:(id)dimension extra:(id)extra { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)trackService:(id)service metrics:(id)metrics dimension:(id)dimension extra:(id)extra syncWrite:(BOOL)syncWrite { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
+%end
+
+%hook TTMonitor
++ (void)trackData:(id)data logTypeStr:(id)logType { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)trackService:(id)service status:(NSInteger)status extra:(id)extra { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
++ (void)trackService:(id)service value:(float)value extra:(id)extra { BH_HIT(); if (BHDropTelemetry()) return; %orig; }
+%end
+
+// Clean share links: TikTok leaves out the install ID and u_code (sharer) parameters, and copied
+// tiktok.com links lose their query string.
+%hook AWEAdaptShareSettings
++ (BOOL)shouldIncludeIIDInShareURL {
+    BH_HIT();
+    if ([BHIManager cleanShareLinks]) return NO;
+    return %orig;
+}
++ (BOOL)shouldIncludeIIDInShareURLWithType:(id)type {
+    BH_HIT();
+    if ([BHIManager cleanShareLinks]) return NO;
+    return %orig;
+}
++ (BOOL)shouldIncludeUCodeInShareURL {
+    BH_HIT();
+    if ([BHIManager cleanShareLinks]) return NO;
+    return %orig;
+}
+%end
+
+%hook UIPasteboard
+- (void)setString:(NSString *)string {
+    BH_HIT();
+    if ([BHIManager cleanShareLinks]) {
+        NSString *clean = BHCleanTikTokLink(string);
+        if (clean != string) {
+            BHTestNote(@"share.clean", [NSString stringWithFormat:@"copied %@", clean]);
+            %orig(clean);
+            return;
+        }
+    }
+    %orig;
+}
+%end
+// generalPasteboard is usually this private subclass, which may override setString:
+%hook _UIConcretePasteboard
+- (void)setString:(NSString *)string {
+    BH_HIT();
+    if ([BHIManager cleanShareLinks]) {
+        NSString *clean = BHCleanTikTokLink(string);
+        if (clean != string) {
+            BHTestNote(@"share.clean", [NSString stringWithFormat:@"copied %@", clean]);
+            %orig(clean);
+            return;
+        }
+    }
+    %orig;
+}
+%end
+
 %ctor {
-    jailbreakPaths = @[
+    // only paths that exist on jailbroken devices; real iOS files (dyld, SystemVersion.plist,
+    // libz) were removed because hiding them can break the app
+    jailbreakPaths = [NSSet setWithArray:@[
         @"/Applications/Cydia.app", @"/Applications/blackra1n.app",
         @"/Applications/FakeCarrier.app", @"/Applications/Icy.app",
         @"/Applications/IntelliScreen.app", @"/Applications/MxTube.app",
@@ -2282,14 +3394,13 @@ static BOOL isAuthenticationShowed = FALSE;
         @"/Library/MobileSubstrate/CydiaSubstrate.dylib", @"/Library/TweakInject",
         @"/Library/MobileSubstrate/MobileSubstrate.dylib", @"Library/MobileSubstrate/MobileSubstrate.dylib",
         @"/Library/MobileSubstrate/DynamicLibraries/LiveClock.plist", @"/Library/MobileSubstrate/DynamicLibraries/Veency.plist",
-        @"/System/Library/LaunchDaemons/com.ikey.bbot.plist", @"/System/Library/LaunchDaemons/com.saurik.Cydia.Startup.plist", @"/System/Library/CoreServices/SystemVersion.plist",
+        @"/System/Library/LaunchDaemons/com.ikey.bbot.plist", @"/System/Library/LaunchDaemons/com.saurik.Cydia.Startup.plist",
         @"/private/var/mobile/Library/SBSettings/Themes", @"/private/var/lib/cydia",
         @"/private/var/tmp/cydia.log", @"/private/var/log/syslog",
         @"/private/var/cache/apt/", @"/private/var/lib/apt",
         @"/private/var/Users/", @"/private/var/stash",
-        @"/usr/lib/libjailbreak.dylib", @"/usr/lib/libz.dylib",
+        @"/usr/lib/libjailbreak.dylib",
         @"/usr/lib/system/introspectionNSZombieEnabled",
-        @"/usr/lib/dyld",
         @"/jb/amfid_payload.dylib", @"/jb/libjailbreak.dylib",
         @"/jb/jailbreakd.plist", @"/jb/offsets.plist",
         @"/jb/lzma",
@@ -2298,6 +3409,7 @@ static BOOL isAuthenticationShowed = FALSE;
         @"/etc/apt/sources.list.d/sileo.sources", @"/etc/apt/sources.list.d/electra.list",
         @"/etc/apt", @"/etc/ssl/certs", @"/etc/ssl/cert.pem",
         @"/bin/sh", @"/bin/bash",
-    ];
+    ]];
+    BHPrepareTimeZoneLocaleSpoof(); // before %init, so it reads the real values
     %init;
 }

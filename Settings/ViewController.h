@@ -4,11 +4,11 @@
 //
 //  Created by raul on 08/10/2024.
 //
+//  Root BHTikTok++ settings page: a list of categories, each opening its own page.
+//
 
 #import <UIKit/UIKit.h>
-#import "TikTokHeaders.h"
-@interface ViewController : UIViewController <UITableViewDelegate, UITableViewDataSource, UITextFieldDelegate>
+#import "BHSettingsListViewController.h"
 
-
+@interface ViewController : BHSettingsListViewController
 @end
-

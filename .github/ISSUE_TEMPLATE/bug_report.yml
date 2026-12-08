@@ -1,0 +1,142 @@
+name: Bug report
+description: Something in BHTTR doesn't work. Attach the Hook Health Check and Test Mode Report.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please read [Reporting a bug](https://github.com/pisknk/BHTTR/blob/main/REPORTING_BUGS.md) first: it shows how to get the two report files this form asks for.
+
+        BHTTR is updated about once a month or every two months, so a fix may come with the next update.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you report
+      options:
+        - label: I searched the existing issues and this hasn't been reported yet.
+          required: true
+        - label: I turned the feature off and checked whether the problem goes away.
+          required: true
+
+  - type: input
+    id: feature
+    attributes:
+      label: Feature
+      description: The BHTTR setting involved.
+      placeholder: Hide Videos You've Seen
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What went wrong, in a sentence or two.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should have happened
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: feature-off
+    attributes:
+      label: Does it still happen with that feature turned off?
+      options:
+        - "No, only with the feature on"
+        - "Yes, it happens either way"
+        - "I didn't check"
+    validations:
+      required: true
+
+  - type: input
+    id: bhttr-version
+    attributes:
+      label: BHTTR version
+      placeholder: "1.9"
+    validations:
+      required: true
+
+  - type: input
+    id: tiktok-version
+    attributes:
+      label: TikTok version
+      description: The second line of either report shows it.
+      placeholder: 48.1.0 (481032)
+    validations:
+      required: true
+
+  - type: input
+    id: ios-version
+    attributes:
+      label: iOS version and device
+      placeholder: iOS 18.2, iPhone 15 Pro
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How BHTTR is installed
+      options:
+        - Rootless jailbreak (.deb)
+        - Rootful jailbreak (.deb)
+        - Roothide jailbreak (.deb)
+        - TrollStore (TrollFools + BHTikTok.dylib)
+        - Sideloaded IPA (BHTikTok-sideload.dylib)
+    validations:
+      required: true
+
+  - type: textarea
+    id: reports
+    attributes:
+      label: Reports
+      description: |
+        Drag the files into this box. Both are required:
+        - `BHTTR-hook-health.txt`: Developer → Health → Hook Health Check
+        - `BHTTR-test-mode.txt`: Developer → Test Mode, turn on Test Mode on Next Launch, reopen TikTok, reproduce the bug, then export the Test Mode Report
+        - `BHTTR-region.txt`: Developer → Health → Region Report (region bugs only)
+
+        Issues are public: read each file and remove anything you don't want to share before attaching it.
+      placeholder: Drag BHTTR-hook-health.txt and BHTTR-test-mode.txt here
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: attached
+    attributes:
+      label: Attached files
+      options:
+        - label: I attached BHTTR-hook-health.txt
+          required: true
+        - label: I attached BHTTR-test-mode.txt, recorded while reproducing the bug
+          required: true
+
+  - type: textarea
+    id: media
+    attributes:
+      label: Screenshots or recordings
+      description: Optional, but very helpful for anything visual.
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Other tweaks installed, when it started, anything you already tried.

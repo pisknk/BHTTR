@@ -15,7 +15,11 @@
     authenticateButton.center = self.view.center;
     [authenticateButton addTarget:self action:@selector(authenticateButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:authenticateButton];
-    
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // after presentation, so the no-passcode path below can dismiss immediately
     [self authenticate];
 }
 
@@ -40,7 +44,10 @@
             });
         }];
     } else {
-        // no biometry
+        // bug fix: without a device passcode nothing can authenticate, and this screen used to
+        // stay up forever, locking the user out of TikTok. The lock can't be enforced, so let them in.
+        NSLog(@"[BHTikTok] App Lock unavailable: %@", error.localizedDescription);
+        [self dismissViewControllerAnimated:YES completion:nil];
     }
 }
 

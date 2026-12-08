@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: How to report a bug
+    url: https://github.com/pisknk/BHTTR/blob/main/REPORTING_BUGS.md
+    about: How to get the Hook Health Check and Test Mode Report before filing a bug.

@@ -1,87 +1,134 @@
 #import "BHIManager.h"
+#import "Settings/BHTestMode.h"
 #import "TikTokHeaders.h"
 
 @implementation BHIManager
 + (BOOL)hideAds {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"hide_ads"];
+    return BHTestModeFlag(@"hide_ads");
 }
 + (BOOL)downloadButton {
-     return [[NSUserDefaults standardUserDefaults] boolForKey:@"download_button"];
+    return BHTestModeFlag(@"download_button");
 }
 + (BOOL)shareSheet {
-     return [[NSUserDefaults standardUserDefaults] boolForKey:@"share_sheet"];
+    return BHTestModeFlag(@"share_sheet");
 }
 + (BOOL)removeWatermark {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"remove_watermark"];
+    return BHTestModeFlag(@"remove_watermark");
 }
 + (BOOL)hideElementButton {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"remove_elements_button"];
+    return BHTestModeFlag(@"remove_elements_button");
 }
 + (BOOL)uploadRegion {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"upload_region"];
+    return BHTestModeFlag(@"upload_region");
 }
 + (BOOL)autoPlay {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"auto_play"];
+    return BHTestModeFlag(@"auto_play");
 }
 + (BOOL)stopPlay {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"stop_play"];
+    return BHTestModeFlag(@"stop_play");
 }
 + (BOOL)progressBar {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"show_porgress_bar"];
+    return BHTestModeFlag(@"show_porgress_bar");
 }
 + (BOOL)transparentCommnet {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"transparent_commnet"];
+    return BHTestModeFlag(@"transparent_commnet");
 }
 + (BOOL)showUsername {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"show_username"];
+    return BHTestModeFlag(@"show_username");
 }
 + (BOOL)disablePullToRefresh {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"pull_to_refresh"];
+    return BHTestModeFlag(@"pull_to_refresh");
 }
 + (BOOL)disableUnsensitive {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"disable_unsensitive"];
+    return BHTestModeFlag(@"disable_unsensitive");
 }
 + (BOOL)disableWarnings {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"disable_warnings"];
+    return BHTestModeFlag(@"disable_warnings");
 }
 + (BOOL)disableLive {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"disable_live"];
+    return BHTestModeFlag(@"disable_live");
 }
 + (BOOL)skipRecommendations {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"skip_recommnedations"];
+    return BHTestModeFlag(@"skip_recommnedations");
 }
 + (BOOL)likeConfirmation {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"like_confirm"];
+    return BHTestModeFlag(@"like_confirm");
 }
 + (BOOL)likeCommentConfirmation {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"like_comment_confirm"];
+    return BHTestModeFlag(@"like_comment_confirm");
 }
 + (BOOL)dislikeCommentConfirmation {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"dislike_comment_confirm"];
+    return BHTestModeFlag(@"dislike_comment_confirm");
 }
 + (BOOL)followConfirmation {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"follow_confirm"];
+    return BHTestModeFlag(@"follow_confirm");
+}
++ (BOOL)feedHideShop {
+    return BHTestModeFlag(@"feed_hide_shop");
+}
++ (BOOL)feedHideAI {
+    return BHTestModeFlag(@"feed_hide_ai");
+}
++ (BOOL)feedHideSeen {
+    return BHTestModeFlag(@"feed_hide_seen");
+}
++ (BOOL)creatorCountry {
+    return BHTestModeFlag(@"creator_country");
+}
++ (BOOL)exactCounts {
+    return BHTestModeFlag(@"exact_counts");
+}
++ (BOOL)resumePlayback {
+    return BHTestModeFlag(@"resume_playback");
+}
++ (BOOL)commentFilter {
+    return BHTestModeFlag(@"comment_filter");
+}
++ (BOOL)ghostStoryViews {
+    return BHTestModeFlag(@"ghost_story_views");
+}
++ (BOOL)ghostProfileViews {
+    return BHTestModeFlag(@"ghost_profile_views");
+}
++ (BOOL)skipSplashAd {
+    return BHTestModeFlag(@"skip_splash_ad");
+}
++ (BOOL)disableTelemetry {
+    return BHTestModeFlag(@"disable_telemetry");
+}
++ (BOOL)cleanShareLinks {
+    return BHTestModeFlag(@"clean_share_links");
+}
++ (NSArray<NSString *> *)commentFilterWords {
+    // comma or new line separated, matched case-insensitively against the comment text
+    NSString *raw = [[NSUserDefaults standardUserDefaults] stringForKey:@"comment_filter_words"];
+    NSMutableArray<NSString *> *words = [NSMutableArray array];
+    for (NSString *part in [raw ?: @"" componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@",\n"]]) {
+        NSString *word = [[part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        if (word.length > 0) [words addObject:word];
+    }
+    return words;
 }
 + (BOOL)profileSave {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"save_profile"];
+    return BHTestModeFlag(@"save_profile");
 }
 + (BOOL)profileCopy {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"copy_profile_information"];
+    return BHTestModeFlag(@"copy_profile_information");
 }
 + (BOOL)profileVideoCount {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"uploaded_videos"];
+    return BHTestModeFlag(@"uploaded_videos");
 }
 + (BOOL)alwaysOpenSafari {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"openInBrowser"];
+    return BHTestModeFlag(@"openInBrowser");
 }
 + (BOOL)regionChangingEnabled {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"en_region"];
+    return BHTestModeFlag(@"en_region");
 }
 + (BOOL)speedEnabled {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"playback_en"];
+    return BHTestModeFlag(@"playback_en");
 }
 + (BOOL)liveActionEnabled {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"en_livefunc"];
+    return BHTestModeFlag(@"en_livefunc");
 }
 + (NSNumber *)selectedLiveAction {
     return [[NSUserDefaults standardUserDefaults] objectForKey:@"live_action"];
@@ -90,43 +137,69 @@
     return [[NSUserDefaults standardUserDefaults] objectForKey:@"playback_speed"];
 }
 + (BOOL)videoLikeCount {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"video_like_count"];
+    return BHTestModeFlag(@"video_like_count");
 }
 + (BOOL)videoUploadDate {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"video_upload_date"];
+    return BHTestModeFlag(@"video_upload_date");
 }
 + (NSDictionary *)selectedRegion {
     return [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"region"];
 }
 + (BOOL)fakeChangesEnabled {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"en_fake"];
+    return BHTestModeFlag(@"en_fake");
 }
 + (BOOL)fakeVerified {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"fake_verify"];
+    return BHTestModeFlag(@"fake_verify");
 }
 + (BOOL)extendedBio {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"extended_bio"];
+    return BHTestModeFlag(@"extended_bio");
 }
 + (BOOL)extendedComment {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"extendedComment"];
+    return BHTestModeFlag(@"extendedComment");
 }
 + (BOOL)uploadHD {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"upload_hd"];
+    return BHTestModeFlag(@"upload_hd");
 }
 + (BOOL)appLock {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"padlock"];
+    return BHTestModeFlag(@"padlock");
 }
 + (BOOL)disableScreenshotDetection {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"disable_screenshot_detection"];
+    return BHTestModeFlag(@"disable_screenshot_detection");
 }
 + (BOOL)ghostReadReceipts {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"ghost_read_receipts"];
+    return BHTestModeFlag(@"ghost_read_receipts");
 }
 + (BOOL)ghostTyping {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"ghost_typing"];
+    return BHTestModeFlag(@"ghost_typing");
 }
 + (BOOL)showRegionChangeOption {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"show_region_change_option"];
+    return BHTestModeFlag(@"show_region_change_option");
+}
++ (BOOL)spoofTimeZoneLocale {
+    return BHTestModeFlag(@"spoof_tz_locale");
+}
+// one representative IANA time zone per country offered in Settings -> Region
++ (NSString *)timeZoneNameForRegionCode:(NSString *)code {
+    static NSDictionary<NSString *, NSString *> *zones;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        zones = @{
+            @"SA": @"Asia/Riyadh", @"TW": @"Asia/Taipei", @"HK": @"Asia/Hong_Kong", @"MO": @"Asia/Macau",
+            @"JP": @"Asia/Tokyo", @"KR": @"Asia/Seoul", @"GB": @"Europe/London", @"US": @"America/New_York",
+            @"AU": @"Australia/Sydney", @"CA": @"America/Toronto", @"AR": @"America/Argentina/Buenos_Aires",
+            @"PH": @"Asia/Manila", @"LA": @"Asia/Vientiane", @"MY": @"Asia/Kuala_Lumpur", @"TH": @"Asia/Bangkok",
+            @"SG": @"Asia/Singapore", @"ID": @"Asia/Jakarta", @"VN": @"Asia/Ho_Chi_Minh", @"AI": @"America/Anguilla",
+            @"PA": @"America/Panama", @"DE": @"Europe/Berlin", @"RU": @"Europe/Moscow", @"FR": @"Europe/Paris",
+            @"FI": @"Europe/Helsinki", @"IT": @"Europe/Rome", @"PK": @"Asia/Karachi", @"DK": @"Europe/Copenhagen",
+            @"NO": @"Europe/Oslo", @"SD": @"Africa/Khartoum", @"RO": @"Europe/Bucharest", @"AE": @"Asia/Dubai",
+            @"EG": @"Africa/Cairo", @"LB": @"Asia/Beirut", @"MX": @"America/Mexico_City", @"BR": @"America/Sao_Paulo",
+            @"TR": @"Europe/Istanbul", @"KW": @"Asia/Kuwait", @"DZ": @"Africa/Algiers",
+        };
+    });
+    return zones[code.uppercaseString];
+}
++ (BOOL)replaceShopWithFriends {
+    return BHTestModeFlag(@"replace_shop_with_friends");
 }
 + (void)cleanCache {
     NSArray <NSURL *> *DocumentFiles = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, true).firstObject] includingPropertiesForKeys:@[] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
@@ -197,7 +270,7 @@
     [topMostController() presentViewController:acVC animated:true completion:nil];
 }
 + (void)saveMedia:(id)newFilePath fileExtension:(id)fileextension {
-    NSArray *imageExtensions = @[@"png", @"jpg", @"jpeg", @"gif", @"tiff", @"bmp", @"heif", @"heic", @"svg"];
+    NSArray *imageExtensions = @[@"png", @"jpg", @"jpeg", @"gif", @"tiff", @"bmp", @"heif", @"heic", @"webp", @"svg"];
     NSArray *videoExtensions = @[@"mp4", @"mov", @"avi", @"mkv", @"wmv", @"flv", @"webm"];
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
         PHAssetResourceCreationOptions *options = [[PHAssetResourceCreationOptions alloc] init];
